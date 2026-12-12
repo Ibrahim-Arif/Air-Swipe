@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 """Hand-gesture scroller for macOS. See SPEC.md.
 
-Thumb_Up / Thumb_Down scroll, thumb-index pinch + spread zooms,
-Closed_Fist disables, Open_Palm enables. Stop with Ctrl+C.
+Thumb_Up / Thumb_Down scroll, thumb-index pinch + spread zooms.
+BOTH hands showing closed fists disables; BOTH showing open palms enables
+(each plays a different sound). Stop with Ctrl+C.
 
-    python scroller.py [--camera N] [--model PATH] [--invert]
-                       [--speed-scale F] [--verbose] [--debug-pinch]
+    python scroller.py [--camera N] [--model PATH] [--invert] [--speed-scale F]
+                       [--no-sound] [--verbose] [--debug-pinch]
 """
 
 from __future__ import annotations
@@ -13,6 +14,7 @@ from __future__ import annotations
 import argparse
 import math
 import signal
+import subprocess
 import sys
 import threading
 import time
@@ -57,10 +59,16 @@ THUMB_DOWN = "Thumb_Down"
 FIST = "Closed_Fist"
 PALM = "Open_Palm"
 PINCH = "Pinch"         # synthetic label from landmarks, not from the recognizer
+BOTH_FISTS = "BothFists"    # synthetic: two hands, both closed fists -> disable
+BOTH_PALMS = "BothPalms"    # synthetic: two hands, both open palms -> enable
 
+# One hand can only perform these. Fist/palm only count when BOTH hands show them.
 ACTION_LABELS = {THUMB_UP, THUMB_DOWN, PINCH}
 MODE_LABELS = {FIST, PALM}
-CONTROL_LABELS = ACTION_LABELS | MODE_LABELS
+
+MODE_CONFIRM_FRAMES = 6     # both-hands enable/disable must hold this long (~0.2 s)
+SOUND_ENABLE = "/System/Library/Sounds/Glass.aiff"    # bright chime
+SOUND_DISABLE = "/System/Library/Sounds/Basso.aiff"   # low thud
 
 
 def log(msg: str) -> None:
@@ -142,7 +150,27 @@ class Hand:
         if (self.pinch_d is not None and self.index_ext is not None
                 and self.pinch_d < PINCH_TOUCH and self.index_ext > PINCH_INDEX_MIN_EXT):
             return PINCH
-        return self.label if self.label in CONTROL_LABELS else NONE
+        return self.label if self.label in ACTION_LABELS else NONE
+
+    def mode_label(self) -> str:
+        """FIST / PALM if this hand shows one (and is not in pinch pose), else
+        NONE. Only meaningful when combined across both hands."""
+        if self.control_label() == PINCH:
+            return NONE
+        return self.label if self.label in MODE_LABELS else NONE
+
+
+def both_hands_mode(hands: list[Hand]) -> str:
+    """BOTH_FISTS / BOTH_PALMS only when exactly two hands show the same
+    mode gesture; anything else (one hand, mixed, thumbs...) is NONE."""
+    if len(hands) != 2:
+        return NONE
+    labels = {h.mode_label() for h in hands}
+    if labels == {FIST}:
+        return BOTH_FISTS
+    if labels == {PALM}:
+        return BOTH_PALMS
+    return NONE
 
 
 def hand_from_landmarks(label: str, score: float, lms) -> Hand:
@@ -162,11 +190,12 @@ def hand_from_landmarks(label: str, score: float, lms) -> Hand:
 class HandSelector:
     """Picks the single hand that controls the tool; the other is ignored.
 
-    No owner yet: candidates are hands showing a control gesture (action
-    gestures outrank fist/palm, then recognizer score; a candidate near last
-    frame's candidate is preferred). Once the debouncer confirms a gesture,
-    the hand that produced it becomes the owner and is the only hand fed until
-    the confirmed gesture returns to idle.
+    No owner yet: candidates are hands showing an action gesture (thumb up/
+    down or pinch). Fist and palm are never candidates: they only matter when
+    both hands show them (see both_hands_mode). Highest recognizer score wins,
+    and a candidate near last frame's candidate is preferred. Once the
+    debouncer confirms a gesture, the hand that produced it becomes the owner
+    and is the only hand fed until the confirmed gesture returns to idle.
     """
 
     def __init__(self):
@@ -192,7 +221,7 @@ class HandSelector:
             near = self._nearest(cands, self._last_candidate)
             if near is not None:
                 return near
-        return max(cands, key=lambda h: (h.control_label() in ACTION_LABELS, h.score))
+        return max(cands, key=lambda h: h.score)
 
     def commit(self, picked: Hand | None, confirmed: str) -> None:
         """Call after the controller has consumed this frame."""
@@ -250,20 +279,28 @@ class ScrollState:
 class Controller:
     """Confirmed gestures -> enabled flag + scroll/zoom intent. Starts disabled.
 
-    After step(), `last_zoom` is +1 / -1 / 0 for the caller to act on.
+    Two independent gesture streams:
+    - `label` (active hand: thumbs / pinch) -> scroll and zoom
+    - `both` (BOTH_FISTS / BOTH_PALMS, from both_hands_mode) -> disable / enable,
+      held for MODE_CONFIRM_FRAMES.
+
+    After step(), `last_zoom` is +1 / -1 / 0 for the caller to act on, and the
+    returned events contain "ENABLED" / "DISABLED" when the state flips.
     """
 
     def __init__(self, state: ScrollState):
         self.state = state
         self.debouncer = GestureDebouncer()
+        self.mode_debouncer = GestureDebouncer(confirm=MODE_CONFIRM_FRAMES)
         self.zoom = ZoomTracker()
         self.enabled = False
         self.last_zoom = 0
         self._pinch_exit_n = 0
 
-    def step(self, label: str, now: float, pinch_d: float | None = None) -> list[str]:
-        """Feed one frame's label (and the active hand's pinch distance, if
-        known); returns human-readable events to log."""
+    def step(self, label: str, now: float, pinch_d: float | None = None,
+             both: str = NONE) -> list[str]:
+        """Feed one frame: the active hand's label (and its pinch distance, if
+        known) plus the both-hands mode; returns human-readable events."""
         events: list[str] = []
         self.last_zoom = 0
 
@@ -286,10 +323,15 @@ class Controller:
 
         if confirmed != prev:
             events.append(f"gesture confirmed: {confirmed}")
-            if confirmed == PALM and not self.enabled:
+
+        mode_prev = self.mode_debouncer.confirmed
+        mode = self.mode_debouncer.update(both)
+        if mode != mode_prev:
+            events.append(f"gesture confirmed: {mode}")
+            if mode == BOTH_PALMS and not self.enabled:
                 self.enabled = True
                 events.append("ENABLED")
-            elif confirmed == FIST and self.enabled:
+            elif mode == BOTH_FISTS and self.enabled:
                 self.enabled = False
                 events.append("DISABLED")
 
@@ -338,6 +380,21 @@ def post_zoom(Quartz, direction: int) -> None:
         ev = Quartz.CGEventCreateKeyboardEvent(None, key, down)
         Quartz.CGEventSetFlags(ev, Quartz.kCGEventFlagMaskCommand)
         Quartz.CGEventPost(Quartz.kCGHIDEventTap, ev)
+
+
+def play_sound(path: str) -> None:
+    """Fire-and-forget macOS system sound; never blocks or raises."""
+    if not Path(path).is_file():
+        return
+
+    def run():
+        try:
+            subprocess.run(["afplay", path], stdout=subprocess.DEVNULL,
+                           stderr=subprocess.DEVNULL, check=False)
+        except OSError:
+            pass
+
+    threading.Thread(target=run, daemon=True, name="sound").start()
 
 
 def hands_from_result(result) -> list[Hand]:
@@ -406,6 +463,8 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--invert", action="store_true", help="flip scroll direction")
     p.add_argument("--speed-scale", type=float, default=1.0,
                    help="multiply scroll speeds and nudge (default 1.0; 0.5 = half speed)")
+    p.add_argument("--no-sound", action="store_true",
+                   help="do not play the enable/disable sounds")
     p.add_argument("--verbose", action="store_true", help="log hand found/lost")
     p.add_argument("--debug-pinch", action="store_true",
                    help="print pinch metrics ~3x/s while a hand is visible (for tuning)")
@@ -469,7 +528,7 @@ def main() -> int:
 
     log(f"started: camera={args.camera} model={args.model.name} invert={args.invert} "
         f"speed_scale={args.speed_scale}")
-    log("DISABLED (show an open palm to enable; Ctrl+C to quit)")
+    log("DISABLED (show BOTH open palms to enable, BOTH fists to disable; Ctrl+C to quit)")
 
     exit_code = 0
     failures = 0
@@ -511,12 +570,19 @@ def main() -> int:
                     d = "n/a" if h.pinch_d is None else f"{h.pinch_d:.2f}"
                     e = "n/a" if h.index_ext is None else f"{h.index_ext:.2f}"
                     mark = "*" if h is picked else " "
-                    log(f"{mark}hand label={h.label} d={d} ext={e} -> {h.control_label()}")
+                    log(f"{mark}hand label={h.label} d={d} ext={e} -> "
+                        f"{h.control_label()} (mode {h.mode_label()})")
 
-            events = controller.step(label, now, picked.pinch_d if picked else None)
+            events = controller.step(label, now, picked.pinch_d if picked else None,
+                                     both_hands_mode(hands))
             selector.commit(picked, controller.debouncer.confirmed)
             if controller.last_zoom:
                 post_zoom(Quartz, controller.last_zoom)
+            if not args.no_sound:
+                if "ENABLED" in events:
+                    play_sound(SOUND_ENABLE)
+                elif "DISABLED" in events:
+                    play_sound(SOUND_DISABLE)
 
             for event in events:
                 if args.verbose or not event.startswith("gesture confirmed"):

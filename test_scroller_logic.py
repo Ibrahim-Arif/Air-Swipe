@@ -7,7 +7,7 @@ import unittest
 
 import scroller as s
 from scroller import (
-    FIST, NONE, PALM, THUMB_DOWN, THUMB_UP,
+    BOTH_FISTS, BOTH_PALMS, FIST, NONE, PALM, THUMB_DOWN, THUMB_UP,
     Controller, GestureDebouncer, ScrollRamp, ScrollState,
 )
 
@@ -84,15 +84,15 @@ class ControllerTests(unittest.TestCase):
         self.c = Controller(self.state)
         self.t = 100.0
 
-    def feed(self, label, n):
+    def feed(self, label, n, both=NONE):
         events = []
         for _ in range(n):
             self.t += 1 / 30
-            events += self.c.step(label, self.t)
+            events += self.c.step(label, self.t, None, both)
         return events
 
     def enable(self):
-        self.feed(PALM, s.CONFIRM_FRAMES)
+        self.feed(NONE, s.MODE_CONFIRM_FRAMES, both=BOTH_PALMS)
         self.assertTrue(self.c.enabled)
 
     def test_starts_disabled_and_ignores_thumbs(self):
@@ -102,14 +102,44 @@ class ControllerTests(unittest.TestCase):
         self.assertEqual(self.state.pending_nudge, 0)
         self.assertNotIn("SCROLL up started", events)
 
-    def test_palm_enables(self):
-        events = self.feed(PALM, s.CONFIRM_FRAMES)
+    def test_both_palms_enable(self):
+        events = self.feed(NONE, s.MODE_CONFIRM_FRAMES, both=BOTH_PALMS)
         self.assertTrue(self.c.enabled)
         self.assertEqual(events.count("ENABLED"), 1)
 
-    def test_held_palm_does_not_re_enable_repeatedly(self):
-        events = self.feed(PALM, 30)
+    def test_enable_needs_the_full_hold(self):
+        self.feed(NONE, s.MODE_CONFIRM_FRAMES - 1, both=BOTH_PALMS)
+        self.assertFalse(self.c.enabled)
+
+    def test_held_both_palms_do_not_re_enable_repeatedly(self):
+        events = self.feed(NONE, 40, both=BOTH_PALMS)
         self.assertEqual(events.count("ENABLED"), 1)
+
+    def test_both_fists_while_disabled_do_nothing(self):
+        events = self.feed(NONE, 20, both=BOTH_FISTS)
+        self.assertFalse(self.c.enabled)
+        self.assertNotIn("DISABLED", events)
+
+    def test_flickering_both_palms_never_enable(self):
+        for _ in range(5):
+            self.feed(NONE, s.MODE_CONFIRM_FRAMES - 1, both=BOTH_PALMS)
+            self.feed(NONE, 1, both=NONE)
+        self.assertFalse(self.c.enabled)
+
+    def test_flickering_both_fists_never_disable(self):
+        self.enable()
+        for _ in range(5):
+            self.feed(NONE, s.MODE_CONFIRM_FRAMES - 1, both=BOTH_FISTS)
+            self.feed(NONE, 1, both=NONE)
+        self.assertTrue(self.c.enabled)
+
+    def test_toggles_emit_events_for_sounds(self):
+        on = self.feed(NONE, s.MODE_CONFIRM_FRAMES, both=BOTH_PALMS)
+        off = self.feed(NONE, s.MODE_CONFIRM_FRAMES + 2, both=BOTH_FISTS)
+        self.assertIn("ENABLED", on)
+        self.assertNotIn("DISABLED", on)
+        self.assertIn("DISABLED", off)
+        self.assertNotIn("ENABLED", off)
 
     def test_thumb_up_scrolls_with_nudge(self):
         self.enable()
@@ -130,18 +160,19 @@ class ControllerTests(unittest.TestCase):
         events = self.feed(THUMB_UP, 60)
         self.assertEqual(events.count("SCROLL up started"), 1)
 
-    def test_fist_disables_and_stops_scroll(self):
+    def test_both_fists_disable_and_stop_scroll(self):
         self.enable()
         self.feed(THUMB_UP, s.CONFIRM_FRAMES)
-        events = self.feed(FIST, s.CONFIRM_FRAMES)
+        # a fist is no action gesture, so the active hand's label goes idle
+        events = self.feed(NONE, s.MODE_CONFIRM_FRAMES, both=BOTH_FISTS)
         self.assertFalse(self.c.enabled)
         self.assertEqual(self.state.direction, 0)
         self.assertIn("SCROLL stopped", events)
         self.assertIn("DISABLED", events)
 
-    def test_thumbs_ignored_after_fist_until_palm(self):
+    def test_thumbs_ignored_after_disable_until_both_palms(self):
         self.enable()
-        self.feed(FIST, s.CONFIRM_FRAMES)
+        self.feed(NONE, s.MODE_CONFIRM_FRAMES, both=BOTH_FISTS)
         self.feed(THUMB_UP, 10)
         self.assertEqual(self.state.direction, 0)
         self.enable()
@@ -216,7 +247,22 @@ class HandMetricTests(unittest.TestCase):
 
     def test_touching_with_curled_index_is_not_pinch(self):
         h = s.hand_from_landmarks("Closed_Fist", 0.9, make_landmarks(0.1, 0.9))
-        self.assertEqual(h.control_label(), FIST)
+        self.assertEqual(h.control_label(), NONE)   # a fist is never an action
+        self.assertEqual(h.mode_label(), FIST)
+
+    def test_pinch_pose_is_not_a_fist_for_mode_purposes(self):
+        h = s.hand_from_landmarks("Closed_Fist", 0.9, make_landmarks(0.1, 1.5))
+        self.assertEqual(h.mode_label(), NONE)
+
+    def test_mode_label_only_for_fist_and_palm(self):
+        self.assertEqual(hand("Closed_Fist").mode_label(), FIST)
+        self.assertEqual(hand("Open_Palm").mode_label(), PALM)
+        for lab in ("Thumb_Up", "Victory", "None"):
+            self.assertEqual(hand(lab).mode_label(), NONE)
+
+    def test_fist_and_palm_are_not_actions(self):
+        self.assertEqual(hand(FIST).control_label(), NONE)
+        self.assertEqual(hand(PALM).control_label(), NONE)
 
     def test_spread_is_not_pinch(self):
         h = s.hand_from_landmarks("None", 0.9, make_landmarks(0.8, 1.5))
@@ -243,10 +289,11 @@ class HandSelectorTests(unittest.TestCase):
         self.assertIs(sel.pick([rest, gest]), gest)
         self.assertIs(sel.pick([gest, rest]), gest)
 
-    def test_action_gesture_outranks_fist_or_palm(self):
+    def test_fist_and_palm_are_never_candidates(self):
         sel = s.HandSelector()
-        fist, thumb = hand(FIST, x=0.2, score=0.99), hand(THUMB_UP, x=0.8, score=0.5)
-        self.assertIs(sel.pick([fist, thumb]), thumb)
+        self.assertIsNone(sel.pick([hand(FIST, x=0.2), hand(PALM, x=0.8)]))
+        thumb = hand(THUMB_UP, x=0.8, score=0.5)
+        self.assertIs(sel.pick([hand(FIST, x=0.2, score=0.99), thumb]), thumb)
 
     def test_owner_ignores_other_hands_fist(self):
         sel = s.HandSelector()
@@ -272,8 +319,32 @@ class HandSelectorTests(unittest.TestCase):
         sel.commit(sel.pick([g]), THUMB_UP)
         self.assertIsNone(sel.pick([hand(FIST, x=0.1)]))   # other hand still ignored
         sel.commit(None, NONE)                              # confirmed gesture ended
-        fist = hand(FIST, x=0.1)
-        self.assertIs(sel.pick([fist]), fist)               # now it may take over
+        other = hand(THUMB_DOWN, x=0.1)
+        self.assertIs(sel.pick([other]), other)             # now it may take over
+
+
+class BothHandsModeTests(unittest.TestCase):
+    def test_two_fists(self):
+        self.assertEqual(s.both_hands_mode([hand(FIST, x=0.2), hand(FIST, x=0.8)]), BOTH_FISTS)
+
+    def test_two_palms(self):
+        self.assertEqual(s.both_hands_mode([hand(PALM, x=0.2), hand(PALM, x=0.8)]), BOTH_PALMS)
+
+    def test_one_hand_never_counts(self):
+        self.assertEqual(s.both_hands_mode([hand(FIST)]), NONE)
+        self.assertEqual(s.both_hands_mode([hand(PALM)]), NONE)
+        self.assertEqual(s.both_hands_mode([]), NONE)
+
+    def test_mixed_hands_do_not_count(self):
+        self.assertEqual(s.both_hands_mode([hand(FIST, x=0.2), hand(PALM, x=0.8)]), NONE)
+
+    def test_fist_plus_other_gesture_does_not_count(self):
+        self.assertEqual(s.both_hands_mode([hand(FIST, x=0.2), hand(THUMB_UP, x=0.8)]), NONE)
+        self.assertEqual(s.both_hands_mode([hand(FIST, x=0.2), hand("None", x=0.8)]), NONE)
+
+    def test_pinch_pose_does_not_count_as_fist(self):
+        pinching = hand(FIST, x=0.8, d=0.1, ext=1.5)   # recognizer says fist, pose says pinch
+        self.assertEqual(s.both_hands_mode([hand(FIST, x=0.2), pinching]), NONE)
 
 
 class ZoomTrackerTests(unittest.TestCase):
@@ -333,7 +404,9 @@ class PinchControllerTests(unittest.TestCase):
         return events, zooms
 
     def enable(self):
-        self.feed(PALM, s.CONFIRM_FRAMES)
+        for _ in range(s.MODE_CONFIRM_FRAMES):
+            self.t += 1 / 30
+            self.c.step(NONE, self.t, None, BOTH_PALMS)
         self.assertTrue(self.c.enabled)
 
     def test_pinch_ignored_while_disabled(self):
