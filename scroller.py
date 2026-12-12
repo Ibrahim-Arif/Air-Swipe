@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Hand-gesture scroller for macOS. See SPEC.md.
+"""Air Swipe: hand-gesture scroller for macOS. See SPEC.md.
 
 Point with one index finger (other fingers curled) and swipe it up or down
 in front of the camera to scroll, like flicking a touchscreen: the page
