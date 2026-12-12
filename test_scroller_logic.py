@@ -126,6 +126,47 @@ class SwipeTrackerTests(unittest.TestCase):
         for sp in (12.0, 20.0, 12.0):
             self.assertEqual(self.move(sp), 0.0)
 
+    def test_hard_stroke_after_a_settle_breaks_through_the_lockout(self):
+        self.move(0)
+        self.move(-6.0)                                   # swipe up (scrolls down)
+        for _ in range(int(s.SWIPE_OVERRIDE_MIN_AGE / FPS_DT) + 2):
+            self.move(0.0)                                # hand settles briefly
+        self.assertAlmostEqual(self.move(12.0), 12.0, places=5)
+
+    def test_moderate_stroke_after_a_settle_is_still_ignored(self):
+        self.move(0)
+        self.move(-6.0)
+        for _ in range(int(s.SWIPE_OVERRIDE_MIN_AGE / FPS_DT) + 2):
+            self.move(0.0)
+        self.assertEqual(self.move(6.0), 0.0)             # below the override speed
+
+    def test_hard_stroke_right_after_a_swipe_is_still_ignored(self):
+        self.move(0)
+        self.move(-6.0)
+        self.move(1.0)
+        self.assertEqual(self.move(12.0), 0.0)            # the immediate return
+
+    def test_lockout_after_a_fingertip_down_swipe_is_shorter(self):
+        self.move(0)
+        self.move(6.0)                                    # swipe down (scrolls up)
+        for _ in range(int(s.SWIPE_LOCKOUT_AFTER_DOWN / FPS_DT) + 3):
+            self.move(0.0)
+        self.assertAlmostEqual(self.move(-4.0), -4.0, places=5)   # already free
+
+    def test_lockout_after_a_fingertip_down_swipe_still_guards_at_first(self):
+        self.move(0)
+        self.move(6.0)
+        for _ in range(int(0.4 / FPS_DT)):
+            self.move(0.0)
+        self.assertEqual(self.move(-4.0), 0.0)
+
+    def test_lockout_after_a_fingertip_up_swipe_is_the_longer_one(self):
+        self.move(0)
+        self.move(-6.0)
+        for _ in range(int(s.SWIPE_LOCKOUT_AFTER_DOWN / FPS_DT) + 3):
+            self.move(0.0)                                # past the short lockout only
+        self.assertEqual(self.move(4.0), 0.0)
+
     def test_turnaround_during_swipe_ends_it_and_is_not_a_new_swipe(self):
         self.move(0)
         self.move(-6.0)

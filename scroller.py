@@ -41,7 +41,10 @@ SWIPE_MIN_SPEED_UP = 2.0     # fingertip-UP speed that counts (scroll down); rai
 SWIPE_HOLD_RATIO = 0.6       # a swipe lasts while speed stays above this fraction of the minimum
 SWIPE_EMA = 0.5              # smoothing of the fingertip velocity
 SWIPE_MAX_GAP = 0.2          # s without a fingertip sample before tracking restarts
-SWIPE_RETURN_LOCKOUT = 2.0   # s after a swipe during which the opposite direction is ignored
+SWIPE_RETURN_LOCKOUT = 2.0   # s after a fingertip-UP swipe (scroll down) when fingertip-down motion is ignored
+SWIPE_LOCKOUT_AFTER_DOWN = 1.0  # s after a fingertip-DOWN swipe (scroll up) when fingertip-up motion is ignored
+SWIPE_OVERRIDE_SPEED = 10.0  # a stroke this fast breaks through a lockout...
+SWIPE_OVERRIDE_MIN_AGE = 0.5  # ...but only this long after the previous swipe (not its immediate return)
 FLICK_GAIN = 125.0           # scroll px/s per (palm length/s) of swipe speed
 FLICK_MAX_VELOCITY = 1250.0  # px/s cap
 MOMENTUM_TAU = 0.35          # s; coasting speed decays as exp(-t / tau)
@@ -149,11 +152,15 @@ class SwipeTracker:
     direction, and ends otherwise. Slower motion is ignored.
 
     Return-stroke lockout: after a swipe the hand naturally comes back the
-    other way, often quickly. For `lockout` seconds after the last frame of a
-    swipe, motion in the *opposite* direction is ignored completely, however
-    fast, and turning around during a swipe just ends it. Swiping the same way
-    again is never restricted; once the lockout has passed, either direction
-    works at its normal minimum.
+    other way, often quickly. For a while after the last frame of a swipe
+    (`lockout` after a fingertip-up swipe, whose return is a fast drop;
+    `lockout_after_down` after a fingertip-down swipe, whose return is a slow
+    lift), motion in the *opposite* direction is ignored, and turning around
+    during a swipe just ends it. The one exception is a deliberate hard
+    stroke (>= `override_speed`) made at least `override_age` after the last
+    swipe frame: that is a real reversal and goes through. Swiping the same
+    way again is never restricted; once the lockout has passed, either
+    direction works at its normal minimum.
 
     For tuning, `suppressed` counts ignored return strokes and `near_miss` is
     set (and should be cleared by the caller) to the peak speed of a slow
@@ -164,8 +171,13 @@ class SwipeTracker:
 
     def __init__(self, min_speed: float = SWIPE_MIN_SPEED, hold_ratio: float = SWIPE_HOLD_RATIO,
                  ema: float = SWIPE_EMA, max_gap: float = SWIPE_MAX_GAP,
-                 lockout: float = SWIPE_RETURN_LOCKOUT, min_speed_up: float | None = None):
+                 lockout: float = SWIPE_RETURN_LOCKOUT, min_speed_up: float | None = None,
+                 lockout_after_down: float = SWIPE_LOCKOUT_AFTER_DOWN,
+                 override_speed: float = SWIPE_OVERRIDE_SPEED,
+                 override_age: float = SWIPE_OVERRIDE_MIN_AGE):
         self.min_speed, self.hold_ratio = min_speed, hold_ratio
+        self.lockout_after_down = lockout_after_down
+        self.override_speed, self.override_age = override_speed, override_age
         self.min_speed_up = min_speed if min_speed_up is None else min_speed_up
         self.ema, self.max_gap = ema, max_gap
         self.lockout = lockout
@@ -173,6 +185,8 @@ class SwipeTracker:
         self.near_miss: float | None = None
         self._lock_dir = 0          # sign of the return stroke being guarded against
         self._lock_until = -math.inf
+        self._lock_len = lockout
+        self._last_swipe = -math.inf    # time of the last frame of a swipe
         self.reset()
 
     def reset(self) -> None:
@@ -196,7 +210,13 @@ class SwipeTracker:
         return self.min_speed_up if v < 0 else self.min_speed
 
     def _locked(self, v: float, now: float) -> bool:
-        return bool(self._lock_dir) and v * self._lock_dir > 0 and now < self._lock_until
+        if not (self._lock_dir and v * self._lock_dir > 0 and now < self._lock_until):
+            return False
+        # A deliberate, hard stroke made after the hand has had a moment to
+        # settle is a real reversal, not the immediate return.
+        if abs(v) >= self.override_speed and now - self._last_swipe >= self.override_age:
+            return False
+        return True
 
     def _note_slow(self, v: float) -> None:
         """Track slow movements that stayed below the swipe minimum."""
@@ -228,7 +248,9 @@ class SwipeTracker:
                 else:
                     self._peak = v
                     self._lock_dir = -1 if v > 0 else 1
-                    self._lock_until = now + self.lockout
+                    self._lock_len = self.lockout_after_down if v > 0 else self.lockout
+                    self._lock_until = now + self._lock_len
+                    self._last_swipe = now
             else:
                 self._counted = False
                 if not self._locked(v, now):
@@ -237,7 +259,8 @@ class SwipeTracker:
             if abs(v) >= self.min_for(v) * self.hold_ratio:
                 if abs(v) > abs(self._peak):
                     self._peak = v
-                self._lock_until = now + self.lockout
+                self._lock_until = now + self._lock_len
+                self._last_swipe = now
             else:
                 self._peak = 0.0
         else:                                          # turned around: swipe over
@@ -644,8 +667,8 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--model", type=Path, default=DEFAULT_MODEL,
                    help=f"path to gesture_recognizer.task (default {DEFAULT_MODEL})")
     p.add_argument("--invert", action="store_true", help="flip scroll direction")
-    p.add_argument("--speed-scale", type=float, default=0.7,
-                   help="multiply scroll distance (default 0.7; 0.5 = half as far)")
+    p.add_argument("--speed-scale", type=float, default=1.4,
+                   help="multiply scroll distance (default 1.4; 0.5 = half as far)")
     p.add_argument("--zoom", action="store_true",
                    help="turn on pinch zoom (Cmd+= / Cmd+-); off by default for now")
     p.add_argument("--no-sound", action="store_true",

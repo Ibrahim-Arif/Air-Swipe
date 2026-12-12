@@ -7,7 +7,7 @@ Point with your index finger and swipe up or down. The page scrolls like a touch
 ## Features
 
 - **Touchscreen-style swipes.** Swipe your fingertip up or down; the page follows with momentum. Slow movements are ignored.
-- **Return-stroke protection.** After a swipe, motion the opposite way is ignored for 2 seconds, so bringing your hand back doesn't scroll the wrong way. Swiping the same way again is never delayed.
+- **Return-stroke protection.** After a swipe, motion the opposite way is ignored for a moment (2 seconds after a scroll-down swipe, 1 second after a scroll-up swipe), so bringing your hand back doesn't scroll the wrong way. A deliberate hard stroke still reverses right away. Swiping the same way again is never delayed.
 - **Safe on/off.** Show **both open palms** to enable and **both fists** to disable. Each plays a different sound. It starts disabled, and one hand alone never toggles it.
 - **Mac camera by default.** It picks the built-in camera and skips an iPhone's Continuity Camera.
 - **Optional pinch-to-zoom.** Off by default; turn it on with `--zoom`.
@@ -57,7 +57,7 @@ python scroller.py
 |---|---|
 | `--camera N` | Use camera index N. Default: the Mac's built-in camera. |
 | `--list-cameras` | Print the available cameras and exit. |
-| `--speed-scale F` | Multiply scroll distance. Default `0.7`. |
+| `--speed-scale F` | Multiply scroll distance. Default `1.4`. |
 | `--invert` | Flip the scroll direction. |
 | `--zoom` | Turn on pinch zoom (Cmd+= and Cmd+-). |
 | `--no-sound` | Turn off the enable and disable sounds. |
@@ -72,7 +72,7 @@ The log prints the peak speed of each swipe, ignored return strokes, and slow mo
 All numbers are named constants at the top of `scroller.py`, for example:
 
 - `SWIPE_MIN_SPEED` and `SWIPE_MIN_SPEED_UP`: how fast a swipe must be.
-- `SWIPE_RETURN_LOCKOUT`: how long the opposite direction is ignored after a swipe.
+- `SWIPE_RETURN_LOCKOUT`, `SWIPE_LOCKOUT_AFTER_DOWN` and `SWIPE_OVERRIDE_SPEED`: how long the opposite direction is ignored after a swipe, and how hard a stroke must be to reverse early.
 - `FLICK_GAIN`, `FLICK_MAX_VELOCITY` and `MOMENTUM_TAU`: scroll speed and coasting.
 
 See [SPEC.md](SPEC.md) for the full design.
