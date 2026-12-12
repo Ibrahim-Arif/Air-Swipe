@@ -487,6 +487,13 @@ class Controller:
             # earlier content, i.e. scroll up (positive velocity).
             velocity = max(-FLICK_MAX_VELOCITY, min(FLICK_MAX_VELOCITY, flick * FLICK_GAIN))
             with self.state.lock:
+                cur = self.state.velocity
+                # A new swipe the same way as the page is still coasting only
+                # ever speeds it up: one stroke can split into two swipes and
+                # the weaker second half must not cut the coasting short. A
+                # swipe the other way replaces it.
+                if not self._swiping and cur * velocity > 0 and abs(cur) > abs(velocity):
+                    velocity = cur
                 self.state.velocity = velocity
             self._swipe_peak = flick
             if not self._swiping:

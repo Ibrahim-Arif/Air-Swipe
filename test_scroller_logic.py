@@ -384,6 +384,23 @@ class ControllerTests(unittest.TestCase):
         self.assertTrue([e for e in events if e.startswith("ignored return stroke")])
         self.assertEqual(self.state.velocity, scrolling)      # still the first swipe's scroll
 
+    def test_weaker_follow_up_swipe_does_not_slow_the_coasting(self):
+        """One stroke can split in two; the weak second half must not cut the scroll."""
+        self.start_pointing()
+        self.point(5, speed=-9.0)                             # strong swipe (scrolls down)
+        strong = self.state.velocity
+        self.point(4, speed=0.0)                              # swipe ends...
+        self.point(2, speed=-3.0)                             # ...and a weak one starts at once
+        self.assertAlmostEqual(self.state.velocity, strong, places=3)
+
+    def test_stronger_follow_up_swipe_speeds_it_up(self):
+        self.start_pointing()
+        self.point(5, speed=-3.5)
+        weak = self.state.velocity
+        self.point(4, speed=0.0)
+        self.point(5, speed=-9.0)
+        self.assertLess(self.state.velocity, weak)
+
     def test_finished_swipe_reports_its_peak(self):
         self.start_pointing()
         self.point(5, speed=8.0)
