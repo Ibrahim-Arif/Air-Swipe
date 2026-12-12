@@ -74,7 +74,7 @@ Scrolling follows a **fingertip swipe** (a "flick"), like a touchscreen. It is a
 - Dropping the hand or relaxing the pose does **not** stop coasting; the momentum finishes naturally.
 - **Disabling** (both fists) stops any coasting immediately.
 - Events are `kCGScrollEventUnitPixel`, posted to `kCGHIDEventTap`, delivered to whatever app is under the pointer/frontmost per normal macOS behavior.
-- `--speed-scale F` multiplies the distance scrolled. All numbers are named constants at the top of `scroller.py`.
+- `--speed-scale F` multiplies the distance scrolled (default 0.7, picked by feel; 1.0 is the raw constants). All numbers are named constants at the top of `scroller.py`.
 - There is no thumb up / thumb down scrolling any more.
 
 ## 6b. Zoom (pinch)

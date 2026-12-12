@@ -644,8 +644,8 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--model", type=Path, default=DEFAULT_MODEL,
                    help=f"path to gesture_recognizer.task (default {DEFAULT_MODEL})")
     p.add_argument("--invert", action="store_true", help="flip scroll direction")
-    p.add_argument("--speed-scale", type=float, default=1.0,
-                   help="multiply scroll distance (default 1.0; 0.5 = half as far)")
+    p.add_argument("--speed-scale", type=float, default=0.7,
+                   help="multiply scroll distance (default 0.7; 0.5 = half as far)")
     p.add_argument("--zoom", action="store_true",
                    help="turn on pinch zoom (Cmd+= / Cmd+-); off by default for now")
     p.add_argument("--no-sound", action="store_true",
