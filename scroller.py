@@ -36,10 +36,12 @@ EMIT_HZ = 60            # scroll event rate while coasting
 # on how far the hand is from the camera.
 POINT_INDEX_MIN_EXT = 1.5    # index tip this far from wrist / palm length = extended
 POINT_OTHERS_MAX_EXT = 1.3   # middle/ring/pinky tips closer than this = curled
-SWIPE_MIN_SPEED = 3.0        # fingertip speed that counts as a swipe (slower = ignored)
+SWIPE_MIN_SPEED = 3.0        # fingertip-DOWN speed that counts as a swipe (scroll up)
+SWIPE_MIN_SPEED_UP = 2.0     # fingertip-UP speed that counts (scroll down); raising a finger is slower
 SWIPE_HOLD_RATIO = 0.6       # a swipe lasts while speed stays above this fraction of the minimum
 SWIPE_EMA = 0.5              # smoothing of the fingertip velocity
 SWIPE_MAX_GAP = 0.2          # s without a fingertip sample before tracking restarts
+SWIPE_RETURN_LOCKOUT = 2.0   # s after a swipe during which the opposite direction is ignored
 FLICK_GAIN = 250.0           # scroll px/s per (palm length/s) of swipe speed
 FLICK_MAX_VELOCITY = 2500.0  # px/s cap
 MOMENTUM_TAU = 0.35          # s; coasting speed decays as exp(-t / tau)
@@ -140,49 +142,105 @@ class SwipeTracker:
 
     update() returns the signed peak swipe speed (palm lengths/s, positive =
     fingertip moving DOWN the image) while a swipe is in progress, else 0.0.
-    A swipe starts when the smoothed speed reaches `min_speed`, continues while
-    it stays above `hold_ratio * min_speed` in the same direction, and ends
-    otherwise. A fast reversal starts a new swipe the other way. Slower
-    motion, such as returning the finger, is ignored.
+    A swipe starts when the smoothed speed reaches the minimum for its
+    direction (`min_speed` for fingertip-down, `min_speed_up` for fingertip-up;
+    raising a finger fast is harder than dropping it, so the latter may be
+    lower), continues while it stays above `hold_ratio` of that in the same
+    direction, and ends otherwise. Slower motion is ignored.
+
+    Return-stroke lockout: after a swipe the hand naturally comes back the
+    other way, often quickly. For `lockout` seconds after the last frame of a
+    swipe, motion in the *opposite* direction is ignored completely, however
+    fast, and turning around during a swipe just ends it. Swiping the same way
+    again is never restricted; once the lockout has passed, either direction
+    works at its normal minimum.
+
+    For tuning, `suppressed` counts ignored return strokes and `near_miss` is
+    set (and should be cleared by the caller) to the peak speed of a slow
+    movement that never became a swipe.
     """
 
+    NEAR_MISS_MIN = 1.5     # palms/s: slower movements are not worth reporting
+
     def __init__(self, min_speed: float = SWIPE_MIN_SPEED, hold_ratio: float = SWIPE_HOLD_RATIO,
-                 ema: float = SWIPE_EMA, max_gap: float = SWIPE_MAX_GAP):
+                 ema: float = SWIPE_EMA, max_gap: float = SWIPE_MAX_GAP,
+                 lockout: float = SWIPE_RETURN_LOCKOUT, min_speed_up: float | None = None):
         self.min_speed, self.hold_ratio = min_speed, hold_ratio
+        self.min_speed_up = min_speed if min_speed_up is None else min_speed_up
         self.ema, self.max_gap = ema, max_gap
+        self.lockout = lockout
+        self.suppressed = 0
+        self.near_miss: float | None = None
+        self._lock_dir = 0          # sign of the return stroke being guarded against
+        self._lock_until = -math.inf
         self.reset()
 
     def reset(self) -> None:
+        """Forget the motion in progress (call when the fingertip is no longer
+        tracked). The return-stroke lockout is deliberately kept: it is
+        time-based, and the pointing pose often drops for a moment during the
+        fast return stroke, which must not cancel it."""
         self._prev: tuple[float, float] | None = None
         self._v = 0.0
         self._peak = 0.0
+        self._counted = False       # already counted this suppressed episode
+        self._near = 0.0            # peak of the current slow movement
 
     @property
     def speed(self) -> float:
         """Current smoothed signed fingertip speed (for debugging)."""
         return self._v
 
+    def min_for(self, v: float) -> float:
+        """Minimum speed that starts a swipe in the direction of `v`."""
+        return self.min_speed_up if v < 0 else self.min_speed
+
+    def _locked(self, v: float, now: float) -> bool:
+        return bool(self._lock_dir) and v * self._lock_dir > 0 and now < self._lock_until
+
+    def _note_slow(self, v: float) -> None:
+        """Track slow movements that stayed below the swipe minimum."""
+        if abs(v) >= self.NEAR_MISS_MIN and abs(v) < self.min_for(v):
+            if self._near * v < 0:                       # direction flipped: new movement
+                self._near = 0.0
+            if abs(v) > abs(self._near):
+                self._near = v
+        elif self._near and abs(v) < self.NEAR_MISS_MIN * 0.7:
+            self.near_miss, self._near = self._near, 0.0
+
     def update(self, y: float, scale: float, now: float) -> float:
         prev, self._prev = self._prev, (y, now)
         if prev is None or scale <= 1e-6 or now - prev[1] > self.max_gap or now <= prev[1]:
             self._v = 0.0
             self._peak = 0.0
+            self._near = 0.0
             return 0.0
         inst = (y - prev[0]) / scale / (now - prev[1])
         self._v = self.ema * inst + (1 - self.ema) * self._v
         v = self._v
         if self._peak == 0.0:
-            if abs(v) >= self.min_speed:
-                self._peak = v
+            if abs(v) >= self.min_for(v):
+                self._near = 0.0
+                if self._locked(v, now):
+                    if not self._counted:       # a guarded return stroke
+                        self._counted = True
+                        self.suppressed += 1
+                else:
+                    self._peak = v
+                    self._lock_dir = -1 if v > 0 else 1
+                    self._lock_until = now + self.lockout
+            else:
+                self._counted = False
+                if not self._locked(v, now):
+                    self._note_slow(v)
         elif v * self._peak > 0:                      # same direction
-            if abs(v) >= self.min_speed * self.hold_ratio:
+            if abs(v) >= self.min_for(v) * self.hold_ratio:
                 if abs(v) > abs(self._peak):
                     self._peak = v
+                self._lock_until = now + self.lockout
             else:
                 self._peak = 0.0
-        elif abs(v) >= self.min_speed:                # fast reversal: new swipe
-            self._peak = v
-        else:
+        else:                                          # turned around: swipe over
             self._peak = 0.0
         return self._peak
 
@@ -355,11 +413,13 @@ class Controller:
         self.debouncer = GestureDebouncer()
         self.mode_debouncer = GestureDebouncer(confirm=MODE_CONFIRM_FRAMES)
         self.zoom = ZoomTracker()
-        self.swipe = SwipeTracker()
+        self.swipe = SwipeTracker(min_speed_up=SWIPE_MIN_SPEED_UP)
         self.enabled = False
         self.last_zoom = 0
         self._pinch_exit_n = 0
         self._swiping = False
+        self._swipe_peak = 0.0
+        self.finished_swipe: float | None = None   # peak speed of a swipe that ended this step
 
     def step(self, label: str, now: float, pinch_d: float | None = None,
              both: str = NONE, tip: tuple[float, float] | None = None) -> list[str]:
@@ -368,6 +428,7 @@ class Controller:
         (y, palm_length); returns human-readable events."""
         events: list[str] = []
         self.last_zoom = 0
+        self.finished_swipe = None
 
         # Zoom mode survives while the fingers spread: the hand is still there
         # (pinch_d known) but shows no action pose. Other labels (hand lost, or
@@ -410,7 +471,14 @@ class Controller:
 
         flick = 0.0
         if self.enabled and confirmed == POINT and tip is not None:
+            ignored_before = self.swipe.suppressed
             flick = self.swipe.update(tip[0], tip[1], now)
+            if self.swipe.suppressed > ignored_before:
+                events.append(f"ignored return stroke ({self.swipe.speed:+.1f} palms/s)")
+            if self.swipe.near_miss is not None:
+                nm, self.swipe.near_miss = self.swipe.near_miss, None
+                events.append(f"slow {'down' if nm > 0 else 'up'} movement ignored: peak "
+                              f"{abs(nm):.1f} palms/s, needs {self.swipe.min_for(nm):.1f}")
         else:
             self.swipe.reset()
 
@@ -420,10 +488,15 @@ class Controller:
             velocity = max(-FLICK_MAX_VELOCITY, min(FLICK_MAX_VELOCITY, flick * FLICK_GAIN))
             with self.state.lock:
                 self.state.velocity = velocity
+            self._swipe_peak = flick
             if not self._swiping:
                 self._swiping = True
                 events.append(f"SCROLL {'up' if velocity > 0 else 'down'} (swipe)")
         else:
+            if self._swiping:
+                self.finished_swipe = self._swipe_peak
+                events.append(f"  swipe peak {abs(self._swipe_peak):.1f} palms/s "
+                              f"(fingertip moving {'down' if self._swipe_peak > 0 else 'up'})")
             self._swiping = False
 
         if not self.enabled:
@@ -712,7 +785,9 @@ def main() -> int:
                                      both_hands_mode(hands), tip)
             if debug_now and controller.debouncer.confirmed == POINT:
                 log(f" swipe v={controller.swipe.speed:+.1f} palms/s "
-                    f"(needs |v| >= {SWIPE_MIN_SPEED}); velocity={state.velocity:+.0f} px/s")
+                    f"(needs {SWIPE_MIN_SPEED} down / {SWIPE_MIN_SPEED_UP} up); velocity={state.velocity:+.0f} px/s; "
+                    f"return strokes ignored: {controller.swipe.suppressed}")
+
             selector.commit(picked, controller.debouncer.confirmed)
             if controller.last_zoom:
                 post_zoom(Quartz, controller.last_zoom)

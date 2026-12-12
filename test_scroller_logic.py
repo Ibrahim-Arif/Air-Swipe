@@ -110,10 +110,74 @@ class SwipeTrackerTests(unittest.TestCase):
         for _ in range(10):
             self.assertEqual(self.move(-1.5), 0.0)  # drifting back: no new swipe
 
-    def test_fast_reversal_starts_a_new_swipe(self):
+    def test_return_stroke_above_min_speed_is_ignored(self):
+        """The bug: hand comes back at 4 palms/s after a swipe and scrolled the other way."""
         self.move(0)
-        self.move(6.0)
-        self.assertAlmostEqual(self.move(-6.0), -6.0, places=5)
+        self.move(-6.0)                      # swipe up (scrolls down)
+        self.assertEqual(self.move(1.0), 0.0)
+        for _ in range(5):
+            self.assertEqual(self.move(4.0), 0.0)
+        self.assertEqual(self.sw.suppressed, 1)      # counted once per episode
+
+    def test_even_a_very_fast_return_is_ignored(self):
+        self.move(0)
+        self.move(-6.0)
+        self.move(1.0)
+        for sp in (12.0, 20.0, 12.0):
+            self.assertEqual(self.move(sp), 0.0)
+
+    def test_turnaround_during_swipe_ends_it_and_is_not_a_new_swipe(self):
+        self.move(0)
+        self.move(-6.0)
+        self.assertEqual(self.move(12.0), 0.0)
+        self.assertEqual(self.move(12.0), 0.0)
+
+    def test_same_direction_swipe_is_never_restricted(self):
+        self.move(0)
+        self.move(-6.0)
+        self.move(1.0)
+        self.assertAlmostEqual(self.move(-3.5), -3.5, places=5)
+
+    def test_opposite_swipe_after_lockout_needs_only_normal_speed(self):
+        self.move(0)
+        self.move(-6.0)
+        self.move(1.0)
+        for _ in range(int(s.SWIPE_RETURN_LOCKOUT / FPS_DT) + 3):
+            self.move(0.0)                           # hand rests
+        self.assertAlmostEqual(self.move(4.0), 4.0, places=5)
+
+    def test_fingertip_up_can_have_a_lower_minimum(self):
+        sw = SwipeTracker(min_speed=3.0, min_speed_up=2.0, hold_ratio=0.6, ema=1.0, max_gap=0.2)
+        y, t = 0.5, 10.0
+
+        def mv(speed):
+            nonlocal y, t
+            t += FPS_DT
+            y += speed * PALM_LEN * FPS_DT
+            return sw.update(y, PALM_LEN, t)
+
+        mv(0)
+        self.assertEqual(mv(2.5), 0.0)                       # fingertip down needs 3.0
+        self.assertAlmostEqual(mv(-2.5), -2.5, places=5)     # fingertip up needs only 2.0
+
+    def test_slow_movement_is_reported_as_a_near_miss(self):
+        self.move(0)
+        for sp in (1.0, 2.0, 2.5, 2.0, 0.5, 0.0):
+            self.move(sp)
+        self.assertIsNotNone(self.sw.near_miss)
+        self.assertAlmostEqual(self.sw.near_miss, 2.5, places=5)
+
+    def test_tiny_movement_is_not_reported(self):
+        self.move(0)
+        for sp in (0.5, 1.0, 1.2, 0.8, 0.0, 0.0):
+            self.move(sp)
+        self.assertIsNone(self.sw.near_miss)
+
+    def test_real_swipe_is_not_a_near_miss(self):
+        self.move(0)
+        for sp in (2.0, 6.0, 2.0, 0.5, 0.0, 0.0):
+            self.move(sp)
+        self.assertIsNone(self.sw.near_miss)
 
     def test_gap_in_samples_restarts_tracking(self):
         self.move(0)
@@ -121,6 +185,14 @@ class SwipeTrackerTests(unittest.TestCase):
         self.t += 1.0                                # hand vanished for a second
         self.assertEqual(self.sw.update(self.y + 0.3, PALM_LEN, self.t), 0.0)
         self.assertEqual(self.sw.speed, 0.0)
+
+    def test_reset_keeps_the_return_stroke_lockout(self):
+        self.move(0)
+        self.move(-6.0)                      # swipe up: guards against a downward return
+        self.sw.reset()                      # pose dropped for a moment
+        self.assertEqual(self.move(0), 0.0)
+        self.assertEqual(self.move(6.0), 0.0)
+        self.assertEqual(self.sw.suppressed, 1)
 
     def test_reset_forgets_everything(self):
         self.move(0)
@@ -259,11 +331,70 @@ class ControllerTests(unittest.TestCase):
         self.point(5, speed=8.0)                              # swipe again
         self.assertGreater(self.state.velocity, 0)
 
-    def test_fast_reversal_flips_direction(self):
+    def test_reversal_within_lockout_is_ignored(self):
         self.start_pointing()
         self.point(5, speed=8.0)
-        self.point(6, speed=-8.0)
+        after_swipe = self.state.velocity
+        self.point(6, speed=-8.0)                             # hand comes straight back, fast
+        self.assertAlmostEqual(self.state.velocity, after_swipe)
+        self.assertGreater(self.state.velocity, 0)
+
+    def test_reversal_works_after_the_lockout(self):
+        self.start_pointing()
+        self.point(5, speed=8.0)
+        self.point(int(s.SWIPE_RETURN_LOCKOUT / FPS_DT) + 15, speed=0.0)   # hand rests past the lockout
+        self.state.velocity = 0.0
+        self.point(5, speed=-8.0)
         self.assertLess(self.state.velocity, 0)
+
+    def test_normal_log_shows_swipe_speed_and_direction(self):
+        self.start_pointing()
+        events = self.point(5, speed=8.0)
+        for _ in range(10):
+            events += self.point(1, speed=0.0)
+        peak = [e for e in events if e.strip().startswith("swipe peak")]
+        self.assertEqual(len(peak), 1)
+        self.assertIn("moving down", peak[0])
+
+    def test_ignored_return_stroke_is_logged(self):
+        self.start_pointing()
+        self.point(5, speed=-8.0)                             # swipe up
+        events = self.point(8, speed=5.0)                     # hand comes straight back
+        self.assertTrue([e for e in events if e.startswith("ignored return stroke")])
+        self.assertLess(self.state.velocity, 0)               # still scrolling the first way
+
+    def test_finger_up_scrolls_down_at_the_lower_minimum(self):
+        self.start_pointing()
+        self.point(8, speed=-2.6)                             # slower than 3.0, above 2.0
+        self.assertLess(self.state.velocity, 0)
+
+    def test_finger_down_still_needs_the_higher_minimum(self):
+        self.start_pointing()
+        self.point(8, speed=2.6)
+        self.assertEqual(self.state.velocity, 0)
+
+    def test_pose_dropout_does_not_cancel_the_lockout(self):
+        """Regression: the pointing pose flickers during the fast return stroke."""
+        self.start_pointing()
+        self.point(5, speed=-8.0)                             # swipe up (scrolls down)
+        scrolling = self.state.velocity
+        self.feed(NONE, 3)                                    # pose lost -> tracker reset
+        self.point(s.CONFIRM_FRAMES)                          # pose back, fingertip still
+        events = self.point(6, speed=8.0)                     # hand comes straight back down
+        self.assertTrue([e for e in events if e.startswith("ignored return stroke")])
+        self.assertEqual(self.state.velocity, scrolling)      # still the first swipe's scroll
+
+    def test_finished_swipe_reports_its_peak(self):
+        self.start_pointing()
+        self.point(5, speed=8.0)
+        done = None
+        for _ in range(10):
+            self.point(1, speed=0.0)
+            if self.c.finished_swipe is not None:
+                done = self.c.finished_swipe
+                break
+        self.assertIsNotNone(done)
+        self.assertGreater(done, 5.0)
 
     def test_dropping_the_hand_keeps_coasting(self):
         self.start_pointing()

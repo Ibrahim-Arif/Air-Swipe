@@ -64,9 +64,9 @@ Scrolling follows a **fingertip swipe** (a "flick"), like a touchscreen. It is a
 **Fingertip velocity:** while `Point` is confirmed, the index fingertip's vertical speed is measured each frame in *palm lengths per second* (so it does not depend on distance from the camera), smoothed with an EMA of `SWIPE_EMA = 0.5`. The image is mirrored left-right only, so up is still up. A gap of more than `SWIPE_MAX_GAP = 0.2` s in samples restarts tracking.
 
 **Swipe detection:**
-- A swipe **starts** when the smoothed speed reaches `SWIPE_MIN_SPEED = 3.0` palms/s, and **continues** while it stays above `0.6 x` that in the same direction (`SWIPE_HOLD_RATIO`). It records the **peak** speed.
+- A swipe **starts** when the smoothed speed reaches the minimum for its direction: `SWIPE_MIN_SPEED = 3.0` palms/s for a fingertip moving **down** (scrolls up), `SWIPE_MIN_SPEED_UP = 2.0` for a fingertip moving **up** (scrolls down). The asymmetry exists because raising a finger quickly is harder than letting it drop; with one shared bar, scroll-down swipes were often too slow to register while the fast return stroke registered as scroll-up. A swipe **continues** while the speed stays above `0.6 x` its minimum in the same direction (`SWIPE_HOLD_RATIO`). It records the **peak** speed.
 - Slower movement, including bringing the finger back after a swipe, is **ignored**: no scroll, and it does not cancel the coasting already in progress. This replaces a "lift" gesture.
-- A fast swipe the opposite way starts a new swipe in that direction.
+- **Return-stroke lockout:** after a swipe, the hand comes back the other way, often quickly (lowering a hand is faster than raising it), and that return must not scroll the opposite direction. For `SWIPE_RETURN_LOCKOUT = 2.0` s after the last frame of a swipe, motion in the *opposite* direction is ignored completely, however fast (a hard lock, no override). Turning around during a swipe simply ends it. Swiping the *same* direction again is never restricted. After the lockout, the normal minimum applies in either direction, so reversing means pausing about two seconds first. The lockout is time-based and survives the pointing pose dropping out for a moment (the pose often flickers during a fast return stroke); only the motion in progress is forgotten then. (An earlier version let a 2x-faster return through, and a later one erased the lockout whenever the pose dropped; real return strokes got through both.)
 
 **Natural touchscreen direction:** the page follows the finger. Fingertip moving **down** → the view moves toward earlier content (scroll up); fingertip moving **up** → the view moves toward later content (scroll down). `--invert` flips this.
 
@@ -88,6 +88,8 @@ The pre-trained bundle has no pinch gesture, so it is detected from the hand lan
 - **Steps:** reference distance starts at the touching `d`; `d` is smoothed (EMA 0.5). Each time smoothed `d` moves `ZOOM_STEP = 0.20` above the reference → one zoom-in step (reference += step); below → one zoom-out step. At most one step per `ZOOM_MIN_INTERVAL = 0.12` s; reference never lags more than 3 steps behind `d` (no runaway zoom).
 - **Output:** zoom in = Cmd+`=` (key code 24), zoom out = Cmd+`-` (key code 27), ANSI key codes, posted to `kCGHIDEventTap`. Works in browsers and most apps.
 - While in zoom mode, new swipes are not detected (momentum already in progress still coasts).
+
+**Always-on log lines** (so tuning needs no special flag): `SCROLL up|down (swipe)` at the start, `swipe peak X palms/s (fingertip moving down|up)` at the end, `ignored return stroke (+/-v palms/s)` when the lockout blocks one, and `slow down|up movement ignored: peak X palms/s, needs Y` when a deliberate-looking motion (peak at least 1.5 palms/s) never reached its minimum.
 
 ## 7. Direction
 - Natural touchscreen semantics (see 6): the page moves the way the fingertip moves.
@@ -113,7 +115,7 @@ Plain lines to stdout, state changes only (not per frame): startup config, `ENAB
 ## 11. CLI
 `python scroller.py [--camera N | --list-cameras] [--model PATH] [--invert] [--speed-scale F] [--zoom] [--no-sound] [--verbose] [--debug]`
 
-`--debug` (alias `--debug-pinch`) prints, about 3 times a second while a hand is visible, each hand's `d`, `ext`, `others` (largest curled-finger extension), its resulting pose and fist/palm mode; and while pointing, the live fingertip speed against the swipe threshold. For tuning.
+`--debug` (alias `--debug-pinch`) prints, about 3 times a second while a hand is visible, each hand's `d`, `ext`, `others` (largest curled-finger extension), its resulting pose and fist/palm mode; and while pointing, the live fingertip speed against the swipe threshold and the number of return strokes ignored; plus one line per swipe with its peak speed and direction. For tuning.
 
 ## 12. Code structure (for testability)
 Keep camera/MediaPipe/Quartz at the edges. Pure, dependency-free pieces:
@@ -141,4 +143,4 @@ Horizontal scroll, thumb up/down scrolling, two-handed scroll/zoom gestures, cus
 10. A gentle swipe moves roughly a screen third; a hard one at most about a screen. Adjust with `--speed-scale` or the constants if not.
 
 ## 15. Open items to tune on first run (not blockers)
-`CONFIRM_FRAMES`, `RELEASE_FRAMES`, `SWIPE_MIN_SPEED`, `FLICK_GAIN`, `FLICK_MAX_VELOCITY`, `MOMENTUM_TAU`, `POINT_INDEX_MIN_EXT`, `POINT_OTHERS_MAX_EXT`, `PINCH_TOUCH`, `PINCH_INDEX_MIN_EXT`, `ZOOM_STEP`, `ZOOM_EXIT_FRAMES` and `MODE_CONFIRM_FRAMES` are expected to need tuning with real use. Known risk: a pinch with the other fingers curled can read as `Closed_Fist` from the recognizer; the `ext` override is meant to prevent that but is untested.
+`CONFIRM_FRAMES`, `RELEASE_FRAMES`, `SWIPE_MIN_SPEED`, `SWIPE_MIN_SPEED_UP`, `SWIPE_RETURN_LOCKOUT`, `FLICK_GAIN`, `FLICK_MAX_VELOCITY`, `MOMENTUM_TAU`, `POINT_INDEX_MIN_EXT`, `POINT_OTHERS_MAX_EXT`, `PINCH_TOUCH`, `PINCH_INDEX_MIN_EXT`, `ZOOM_STEP`, `ZOOM_EXIT_FRAMES` and `MODE_CONFIRM_FRAMES` are expected to need tuning with real use. Known risk: a pinch with the other fingers curled can read as `Closed_Fist` from the recognizer; the `ext` override is meant to prevent that but is untested.
