@@ -42,8 +42,8 @@ SWIPE_HOLD_RATIO = 0.6       # a swipe lasts while speed stays above this fracti
 SWIPE_EMA = 0.5              # smoothing of the fingertip velocity
 SWIPE_MAX_GAP = 0.2          # s without a fingertip sample before tracking restarts
 SWIPE_RETURN_LOCKOUT = 2.0   # s after a swipe during which the opposite direction is ignored
-FLICK_GAIN = 250.0           # scroll px/s per (palm length/s) of swipe speed
-FLICK_MAX_VELOCITY = 2500.0  # px/s cap
+FLICK_GAIN = 125.0           # scroll px/s per (palm length/s) of swipe speed
+FLICK_MAX_VELOCITY = 1250.0  # px/s cap
 MOMENTUM_TAU = 0.35          # s; coasting speed decays as exp(-t / tau)
 MOMENTUM_STOP = 30.0         # px/s below which coasting stops
 
