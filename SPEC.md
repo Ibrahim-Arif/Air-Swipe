@@ -1,6 +1,6 @@
 # Auto-Scroller — Spec
 
-Hand-gesture control for macOS. A webcam watches up to two hands but only one *active* hand controls the tool: thumb up / thumb down scroll the frontmost app, a thumb-index pinch-and-spread zooms, **both hands** showing closed fists disables the tool, **both hands** showing open palms re-enables it, and each plays its own sound.
+Hand-gesture control for macOS. A webcam watches up to two hands but only one *active* hand controls the tool: swiping a pointing index finger up or down scrolls the frontmost app like flicking a touchscreen, a thumb-index pinch-and-spread zooms, **both hands** showing closed fists disables the tool, **both hands** showing open palms re-enables it, and each plays its own sound.
 
 ## 1. Stack and constraints
 - Python 3.12 in a venv. macOS only.
@@ -12,12 +12,11 @@ Hand-gesture control for macOS. A webcam watches up to two hands but only one *a
 - The script makes **no network calls**.
 
 ## 2. Gestures used
-Category names from the pre-trained bundle:
+`Point` and `Pinch` are detected from hand landmarks (the recognizer's label is not used for them); `Closed_Fist` / `Open_Palm` come from the pre-trained bundle's categories:
 
 | Category | Meaning |
 |---|---|
-| `Thumb_Up` | scroll up (view moves toward earlier content) |
-| `Thumb_Down` | scroll down |
+| `Point` (landmark-based, see 6) | swipe the fingertip up/down to scroll |
 | `Closed_Fist` on **both** hands | disable (see 5) |
 | `Open_Palm` on **both** hands | enable (see 5) |
 | `Pinch` (landmark-based, see 6b) | zoom: spread = in, close = out |
@@ -26,7 +25,7 @@ Category names from the pre-trained bundle:
 Score filtering is **not** used; debouncing is frame-based only. Which hand supplies the gesture is decided by section 4b.
 
 ## 3. Capture and inference
-- Default camera index 0, overridable with `--camera N`. Request 640x480 @ 30 fps.
+- **Camera choice:** by default the script lists video devices through AVFoundation (`pyobjc-framework-AVFoundation`) and picks the Mac's own camera: a device named like `FaceTime`/`Built-in`, else the first device that is not an iPhone/iPad/Continuity/Desk View camera. It never picks an iPhone automatically, and logs `camera N: <name>`. `--camera N` overrides; `--list-cameras` prints the devices and indexes and exits. The index is the device's position in AVFoundation's list, which is assumed to match OpenCV's index order (unverified; use `--camera N` if the wrong camera opens). If AVFoundation is missing it warns and uses index 0. Request 640x480 @ 30 fps.
 - Each frame is mirrored (`cv2.flip(frame, 1)`) before inference, converted BGR→RGB, wrapped in `mp.Image`.
 - `num_hands=2`. Recognizer in `VIDEO` running mode, `recognize_for_video` with strictly increasing millisecond timestamps from `time.monotonic()`. Synchronous; one frame in, one result out.
 - Headless: no preview window, no OpenCV GUI calls.
@@ -39,7 +38,7 @@ A small state tracker consumes one label per frame (the gesture category, or `No
 
 ## 4b. Active hand (multi-hand priority)
 Only one hand is ever fed to the debouncer; the other hand's position and gesture are ignored.
-- **Candidates:** hands showing an *action* gesture (`Thumb_Up`, `Thumb_Down`, or a pinch pose). Fist and palm are **never** candidates: they only matter when both hands show them (section 5). Hands showing anything else (e.g. a hand resting on the face) are never candidates either.
+- **Candidates:** hands showing an *action* pose (`Point` or `Pinch`). Fist and palm are **never** candidates: they only matter when both hands show them (section 5). Hands showing anything else (e.g. a hand resting on the face) are never candidates either.
 - **Ranking while no hand is active:** highest recognizer score wins. A candidate that matches the previous frame's candidate by wrist position is preferred to avoid flip-flopping.
 - **Ownership:** when the debouncer confirms a gesture, the hand that produced it becomes the *owner*. While an owner exists only that hand (matched frame to frame by nearest wrist position, within `MATCH_DIST = 0.3` in normalized image coordinates) is fed; the other hand is fully ignored.
 - **Release:** ownership clears when the confirmed gesture returns to idle (owner hand lost or showing a non-control gesture, per the section 4 release rule).
@@ -57,29 +56,43 @@ Only one hand is ever fed to the debouncer; the other hand's position and gestur
 - The two sounds are deliberately different so the state is audible without looking. They fire even when a toggle was a false positive.
 - No sound at startup. If a sound file is missing or `afplay` fails, silently skip. `--no-sound` turns sounds off.
 
-## 6. Scrolling behavior
-Active only when enabled and confirmed gesture is `Thumb_Up` or `Thumb_Down`.
-- **Nudge:** on the frame the gesture is confirmed, emit one immediate scroll of `NUDGE_PX = 60`.
-- **Continuous:** while held, emit scroll events at `EMIT_HZ = 60` from a dedicated thread reading shared state under a lock. Each tick scrolls `speed * dt` pixels (carry the fractional remainder so slow speeds don't round to 0).
-- **Acceleration:** `speed` ramps linearly from `SPEED_MIN = 150` px/s to `SPEED_MAX = 1200` px/s over `RAMP_SECONDS = 3.0` of continuous hold, then stays at the cap. (Lowered from 400 / 3000 / 2.0 after first real use.) `--speed-scale F` multiplies both speeds and the nudge.
-- **Reset:** when the gesture is released, switches direction, no hand is confirmed, or the tool is disabled, scrolling stops at once and the ramp resets to `SPEED_MIN` for the next hold. No momentum/deceleration.
+## 6. Swipe scrolling
+Scrolling follows a **fingertip swipe** (a "flick"), like a touchscreen. It is active only when enabled and the active hand's confirmed gesture is `Point`.
+
+**Point pose** (per frame, from landmarks, 2D): with `scale` = wrist(0) → middle MCP(9) distance, the index tip(8) is `POINT_INDEX_MIN_EXT = 1.5` palms or more from the wrist, and the middle(12), ring(16) and pinky(20) tips are all less than `POINT_OTHERS_MAX_EXT = 1.3` palms from the wrist. The thumb is ignored. A pinch pose (thumb and index tips touching) takes priority over `Point`. Debounced like any other gesture (4 frames to confirm, 2 to release). Thresholds are unverified guesses; tune with `--debug`.
+
+**Fingertip velocity:** while `Point` is confirmed, the index fingertip's vertical speed is measured each frame in *palm lengths per second* (so it does not depend on distance from the camera), smoothed with an EMA of `SWIPE_EMA = 0.5`. The image is mirrored left-right only, so up is still up. A gap of more than `SWIPE_MAX_GAP = 0.2` s in samples restarts tracking.
+
+**Swipe detection:**
+- A swipe **starts** when the smoothed speed reaches `SWIPE_MIN_SPEED = 3.0` palms/s, and **continues** while it stays above `0.6 x` that in the same direction (`SWIPE_HOLD_RATIO`). It records the **peak** speed.
+- Slower movement, including bringing the finger back after a swipe, is **ignored**: no scroll, and it does not cancel the coasting already in progress. This replaces a "lift" gesture.
+- A fast swipe the opposite way starts a new swipe in that direction.
+
+**Natural touchscreen direction:** the page follows the finger. Fingertip moving **down** → the view moves toward earlier content (scroll up); fingertip moving **up** → the view moves toward later content (scroll down). `--invert` flips this.
+
+**Momentum:** during a swipe the scroll velocity is `peak x FLICK_GAIN` (250 px/s per palm/s), capped at `FLICK_MAX_VELOCITY = 2500` px/s. A new swipe replaces the current velocity (it does not add). After the swipe ends, a scroll thread at `EMIT_HZ = 60` lets the velocity decay as `exp(-t / MOMENTUM_TAU)` with `MOMENTUM_TAU = 0.35` s until it falls below `MOMENTUM_STOP = 30` px/s, then stops. Per-tick distance is the exact integral of the decay, so total scroll does not depend on the tick rate; fractional pixels carry over. A typical swipe coasts about `velocity x 0.35` px (about 260 px for the weakest swipe, 875 px at the cap).
+- Dropping the hand or relaxing the pose does **not** stop coasting; the momentum finishes naturally.
+- **Disabling** (both fists) stops any coasting immediately.
 - Events are `kCGScrollEventUnitPixel`, posted to `kCGHIDEventTap`, delivered to whatever app is under the pointer/frontmost per normal macOS behavior.
-- All numbers are named constants at the top of `scroller.py`.
+- `--speed-scale F` multiplies the distance scrolled. All numbers are named constants at the top of `scroller.py`.
+- There is no thumb up / thumb down scrolling any more.
 
 ## 6b. Zoom (pinch)
+**Currently switched off by default**: it only acts when the script is started with `--zoom`. The pinch pose is still detected without it (so a pinch can't be mistaken for a swipe), but no keystrokes are sent and no `ZOOM` lines are logged. Everything below describes behavior with `--zoom`.
+
 The pre-trained bundle has no pinch gesture, so it is detected from the hand landmarks of the active hand (2D only):
 - `scale` = distance wrist(0) → middle-finger MCP(9). `d` = dist(thumb tip 4, index tip 8) / `scale`. `ext` = dist(index tip 8, wrist 0) / `scale`.
 - **Pinch pose** (per frame, overrides the recognizer's label): `d < PINCH_TOUCH = 0.25` and `ext > PINCH_INDEX_MIN_EXT = 1.25`. The `ext` test is there so a closed fist (thumb resting near a curled index) is not mistaken for a pinch. Both thresholds are unverified guesses; tune with `--debug-pinch`.
-- A confirmed `Pinch` (4 frames of pinch pose) starts zoom mode. Zoom acts only while enabled.
-- **Zoom mode persists** while the fingers spread: as long as the active hand is visible and shows no control gesture (spread fingers usually read as `None`), it stays in zoom mode. It ends when the hand is lost, or a thumb label lasts `ZOOM_EXIT_FRAMES = 6` consecutive frames. Short thumb-looking flickers while spreading don't leave zoom mode. (A fist or palm on the active hand is just "no control gesture" and doesn't end it; those only matter with both hands.)
+- A confirmed `Pinch` (4 frames of pinch pose) starts zoom mode. Swipe tracking is off while in zoom mode. Zoom acts only while enabled.
+- **Zoom mode persists** while the fingers spread: as long as the active hand is visible and shows no control gesture (spread fingers usually read as `None`), it stays in zoom mode. It ends when the hand is lost, or the `Point` pose lasts `ZOOM_EXIT_FRAMES = 6` consecutive frames. Short pointing-looking flickers while spreading don't leave zoom mode. (A fist or palm on the active hand is just "no action pose" and doesn't end it; those only matter with both hands.)
 - **Steps:** reference distance starts at the touching `d`; `d` is smoothed (EMA 0.5). Each time smoothed `d` moves `ZOOM_STEP = 0.20` above the reference → one zoom-in step (reference += step); below → one zoom-out step. At most one step per `ZOOM_MIN_INTERVAL = 0.12` s; reference never lags more than 3 steps behind `d` (no runaway zoom).
 - **Output:** zoom in = Cmd+`=` (key code 24), zoom out = Cmd+`-` (key code 27), ANSI key codes, posted to `kCGHIDEventTap`. Works in browsers and most apps.
-- While in zoom mode, scrolling is off.
+- While in zoom mode, new swipes are not detected (momentum already in progress still coasts).
 
 ## 7. Direction
-- Intent: Thumb_Up always moves the view toward earlier content, Thumb_Down toward later content, independent of the user's "natural scrolling" setting.
-- Implementation must establish empirically how synthetic Quartz wheel events interact with the natural-scrolling preference (`defaults read -g com.apple.swipescrolldirection`) rather than assume; the user verifies on first run.
-- `--invert` flag flips direction as a manual escape hatch.
+- Natural touchscreen semantics (see 6): the page moves the way the fingertip moves.
+- A positive scroll velocity means a positive wheel delta (view toward earlier content). Whether macOS "natural scrolling" flips synthetic events is not assumed; the user verifies on first run.
+- `--invert` flips direction as a manual escape hatch.
 
 ## 8. Shutdown
 - Kill switch is **Ctrl+C** in the Terminal. Install `SIGINT`/`SIGTERM` handlers that set a stop flag.
@@ -89,17 +102,18 @@ The pre-trained bundle has no pinch gesture, so it is detected from the hand lan
 ## 9. Startup checks and errors
 Fail fast with a one-line actionable message and non-zero exit:
 - Model missing at `./models/gesture_recognizer.task` (or `--model PATH`): print the official download URL from the MediaPipe docs and the target path. **Do not download.**
-- Camera cannot open or returns no frames: mention `--camera N` and Terminal's Camera permission in System Settings → Privacy & Security.
+- Camera cannot open or returns no frames: mention `--list-cameras`, `--camera N`, other apps using the camera, and Terminal's Camera permission in System Settings → Privacy & Security.
+- No built-in camera found (only iPhone cameras): list what was seen and ask for `--camera N`.
 - Accessibility not granted (events silently ignored otherwise): detect with `AXIsProcessTrusted()` (ApplicationServices) and warn that the terminal app needs Accessibility permission; continue only if the user passes `--ignore-accessibility-check` (optional; may be dropped).
 - Camera drop mid-run (read fails repeatedly): stop scrolling, log, exit non-zero.
 
 ## 10. Logging
-Plain lines to stdout, state changes only (not per frame): startup config, `ENABLED`/`DISABLED`, `ZOOM in|out`, `SCROLL up|down started`, `SCROLL stopped`, hand lost/found, shutdown. A `--verbose` flag may add per-confirmation detail. No images or video are saved or transmitted.
+Plain lines to stdout, state changes only (not per frame): startup config, `ENABLED`/`DISABLED`, `ZOOM in|out`, `SCROLL up|down (swipe)` once per swipe, hand lost/found, shutdown. A `--verbose` flag may add per-confirmation detail. No images or video are saved or transmitted.
 
 ## 11. CLI
-`python scroller.py [--camera N] [--model PATH] [--invert] [--speed-scale F] [--no-sound] [--verbose] [--debug-pinch]`
+`python scroller.py [--camera N | --list-cameras] [--model PATH] [--invert] [--speed-scale F] [--zoom] [--no-sound] [--verbose] [--debug]`
 
-`--debug-pinch` prints `d`, `ext`, the labels and each hand's fist/palm mode about 3 times a second while a hand is visible, for tuning the pinch thresholds.
+`--debug` (alias `--debug-pinch`) prints, about 3 times a second while a hand is visible, each hand's `d`, `ext`, `others` (largest curled-finger extension), its resulting pose and fist/palm mode; and while pointing, the live fingertip speed against the swipe threshold. For tuning.
 
 ## 12. Code structure (for testability)
 Keep camera/MediaPipe/Quartz at the edges. Pure, dependency-free pieces:
@@ -107,24 +121,24 @@ Keep camera/MediaPipe/Quartz at the edges. Pure, dependency-free pieces:
 - `hand_from_landmarks`, `HandSelector`: raw hands → the single active hand (4b).
 - `both_hands_mode`: both hands → `BOTH_FISTS` / `BOTH_PALMS` / none (5).
 - `ZoomTracker`: pinch distance stream → +1 / -1 / 0 zoom steps.
-- `ScrollRamp`: hold duration → speed.
-- `Controller`: debounced events (active-hand label + both-hands mode) → enabled flag + scroll/zoom intent.
+- `SwipeTracker`: fingertip position stream → signed swipe speed (ignores slow motion).
+- `Controller`: debounced events (active-hand label + both-hands mode) → enabled flag + scroll velocity / zoom intent. The scroll thread (Quartz) only decays and emits the shared velocity.
 These can be unit-tested with fake frame sequences (no camera). Tests are written only if asked, and are run only with the user's OK.
 
 ## 13. Out of scope
-Horizontal scroll, two-handed scroll/zoom gestures, custom gestures/training, preview UI, config files, visual notifications, custom sounds, auto-download of the model, launch-at-login, packaging.
+Horizontal scroll, thumb up/down scrolling, two-handed scroll/zoom gestures, custom gestures/training, preview UI, config files, visual notifications, custom sounds, auto-download of the model, launch-at-login, packaging.
 
 ## 14. Manual acceptance (performed by the user)
 1. Start: logs `DISABLED`; thumbs do nothing.
 2. Both open palms in view ~0.2 s → `ENABLED` and the chime plays. A single open palm does nothing.
-3. Thumb up/down → nudge then smooth ramp; releasing stops it immediately; holding ≥2 s reaches the cap.
-4. Brief hand dropout (<2 frames) does not interrupt scrolling; hand leaving frame stops it.
+3. Point with one index finger, others curled (hold ~0.15 s), then swipe the fingertip up quickly: the page moves like a touchscreen drag, coasts, and stops within about a second. Swipe down: the other way. A harder/faster swipe scrolls further.
+4. After a swipe, bring the finger back slowly: nothing scrolls. Swipe again: it scrolls again. Dropping the hand mid-coast lets the coast finish.
 5. Both fists ~0.2 s → `DISABLED` and the low thud plays; scroll stops; thumbs ignored until both palms. A single fist does nothing.
 6. Ctrl+C exits cleanly, camera light turns off.
 7. Direction is correct under both natural-scrolling settings (or `--invert` fixes it).
-8. Rest the other hand on your face (or anywhere) while using thumbs/pinch with the gesture hand: control still works, and the resting hand never disables or enables the tool (it can't: a lone fist/palm is ignored).
+8. Rest the other hand on your face (or anywhere) while swiping or pinching with the gesture hand: control still works, and the resting hand never disables or enables the tool (it can't: a lone fist/palm is ignored).
 9. Touch thumb and index tips ~0.15 s, then spread: page zooms in; bring them back together: zooms out. Letting go of the pinch (drop the hand) ends zoom mode.
-10. Scroll speed feels slow enough to read at the start and reaches the cap after ~3 s.
+10. A gentle swipe moves roughly a screen third; a hard one at most about a screen. Adjust with `--speed-scale` or the constants if not.
 
 ## 15. Open items to tune on first run (not blockers)
-`CONFIRM_FRAMES`, `RELEASE_FRAMES`, speed range, `RAMP_SECONDS`, `PINCH_TOUCH`, `PINCH_INDEX_MIN_EXT`, `ZOOM_STEP`, `ZOOM_EXIT_FRAMES` and `MODE_CONFIRM_FRAMES` are expected to need tuning with real use. Known risk: a pinch with the other fingers curled can read as `Closed_Fist` from the recognizer; the `ext` override is meant to prevent that but is untested.
+`CONFIRM_FRAMES`, `RELEASE_FRAMES`, `SWIPE_MIN_SPEED`, `FLICK_GAIN`, `FLICK_MAX_VELOCITY`, `MOMENTUM_TAU`, `POINT_INDEX_MIN_EXT`, `POINT_OTHERS_MAX_EXT`, `PINCH_TOUCH`, `PINCH_INDEX_MIN_EXT`, `ZOOM_STEP`, `ZOOM_EXIT_FRAMES` and `MODE_CONFIRM_FRAMES` are expected to need tuning with real use. Known risk: a pinch with the other fingers curled can read as `Closed_Fist` from the recognizer; the `ext` override is meant to prevent that but is untested.

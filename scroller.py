@@ -1,12 +1,16 @@
 #!/usr/bin/env python3
 """Hand-gesture scroller for macOS. See SPEC.md.
 
-Thumb_Up / Thumb_Down scroll, thumb-index pinch + spread zooms.
+Point with one index finger (other fingers curled) and swipe it up or down
+in front of the camera to scroll, like flicking a touchscreen: the page
+coasts and slows to a stop; swipe again to continue. Slow movements (such as
+bringing the finger back) are ignored. Thumb-index pinch + spread zooms
+(currently off by default; enable with --zoom).
 BOTH hands showing closed fists disables; BOTH showing open palms enables
 (each plays a different sound). Stop with Ctrl+C.
 
-    python scroller.py [--camera N] [--model PATH] [--invert] [--speed-scale F]
-                       [--no-sound] [--verbose] [--debug-pinch]
+    python scroller.py [--camera N | --list-cameras] [--model PATH] [--invert] [--speed-scale F]
+                       [--zoom] [--no-sound] [--verbose] [--debug]
 """
 
 from __future__ import annotations
@@ -26,11 +30,20 @@ from pathlib import Path
 # ---------------------------------------------------------------------------
 CONFIRM_FRAMES = 4      # identical consecutive frames to confirm a gesture
 RELEASE_FRAMES = 2      # consecutive differing frames to drop a confirmed gesture
-NUDGE_PX = 60           # immediate scroll when a thumb gesture is confirmed
-EMIT_HZ = 60            # scroll event rate while held
-SPEED_MIN = 150.0       # px/s at the start of a hold
-SPEED_MAX = 1200.0      # px/s cap
-RAMP_SECONDS = 3.0      # time to ramp from SPEED_MIN to SPEED_MAX
+EMIT_HZ = 60            # scroll event rate while coasting
+
+# Swipe scrolling. Speeds are in palm lengths per second so they don't depend
+# on how far the hand is from the camera.
+POINT_INDEX_MIN_EXT = 1.5    # index tip this far from wrist / palm length = extended
+POINT_OTHERS_MAX_EXT = 1.3   # middle/ring/pinky tips closer than this = curled
+SWIPE_MIN_SPEED = 3.0        # fingertip speed that counts as a swipe (slower = ignored)
+SWIPE_HOLD_RATIO = 0.6       # a swipe lasts while speed stays above this fraction of the minimum
+SWIPE_EMA = 0.5              # smoothing of the fingertip velocity
+SWIPE_MAX_GAP = 0.2          # s without a fingertip sample before tracking restarts
+FLICK_GAIN = 250.0           # scroll px/s per (palm length/s) of swipe speed
+FLICK_MAX_VELOCITY = 2500.0  # px/s cap
+MOMENTUM_TAU = 0.35          # s; coasting speed decays as exp(-t / tau)
+MOMENTUM_STOP = 30.0         # px/s below which coasting stops
 
 MATCH_DIST = 0.3        # max wrist movement (normalized) between frames to be "the same hand"
 PINCH_TOUCH = 0.25      # thumb-index tip distance / palm length below which tips "touch"
@@ -54,16 +67,15 @@ MODEL_URL = (
 )
 
 NONE = "NONE"           # label for "no hand"; also the idle confirmed state
-THUMB_UP = "Thumb_Up"
-THUMB_DOWN = "Thumb_Down"
 FIST = "Closed_Fist"
 PALM = "Open_Palm"
 PINCH = "Pinch"         # synthetic label from landmarks, not from the recognizer
+POINT = "Point"         # synthetic: index finger out, others curled -> swipe scroll
 BOTH_FISTS = "BothFists"    # synthetic: two hands, both closed fists -> disable
 BOTH_PALMS = "BothPalms"    # synthetic: two hands, both open palms -> enable
 
 # One hand can only perform these. Fist/palm only count when BOTH hands show them.
-ACTION_LABELS = {THUMB_UP, THUMB_DOWN, PINCH}
+ACTION_LABELS = {POINT, PINCH}
 MODE_LABELS = {FIST, PALM}
 
 MODE_CONFIRM_FRAMES = 6     # both-hands enable/disable must hold this long (~0.2 s)
@@ -123,16 +135,56 @@ class GestureDebouncer:
         return self.confirmed
 
 
-class ScrollRamp:
-    """Hold duration (s) -> scroll speed (px/s)."""
+class SwipeTracker:
+    """Fingertip vertical position stream -> flick speed.
 
-    def __init__(self, v_min: float = SPEED_MIN, v_max: float = SPEED_MAX,
-                 seconds: float = RAMP_SECONDS):
-        self.v_min, self.v_max, self.seconds = v_min, v_max, seconds
+    update() returns the signed peak swipe speed (palm lengths/s, positive =
+    fingertip moving DOWN the image) while a swipe is in progress, else 0.0.
+    A swipe starts when the smoothed speed reaches `min_speed`, continues while
+    it stays above `hold_ratio * min_speed` in the same direction, and ends
+    otherwise. A fast reversal starts a new swipe the other way. Slower
+    motion, such as returning the finger, is ignored.
+    """
 
-    def speed(self, held: float) -> float:
-        frac = 0.0 if self.seconds <= 0 else min(1.0, max(0.0, held / self.seconds))
-        return self.v_min + (self.v_max - self.v_min) * frac
+    def __init__(self, min_speed: float = SWIPE_MIN_SPEED, hold_ratio: float = SWIPE_HOLD_RATIO,
+                 ema: float = SWIPE_EMA, max_gap: float = SWIPE_MAX_GAP):
+        self.min_speed, self.hold_ratio = min_speed, hold_ratio
+        self.ema, self.max_gap = ema, max_gap
+        self.reset()
+
+    def reset(self) -> None:
+        self._prev: tuple[float, float] | None = None
+        self._v = 0.0
+        self._peak = 0.0
+
+    @property
+    def speed(self) -> float:
+        """Current smoothed signed fingertip speed (for debugging)."""
+        return self._v
+
+    def update(self, y: float, scale: float, now: float) -> float:
+        prev, self._prev = self._prev, (y, now)
+        if prev is None or scale <= 1e-6 or now - prev[1] > self.max_gap or now <= prev[1]:
+            self._v = 0.0
+            self._peak = 0.0
+            return 0.0
+        inst = (y - prev[0]) / scale / (now - prev[1])
+        self._v = self.ema * inst + (1 - self.ema) * self._v
+        v = self._v
+        if self._peak == 0.0:
+            if abs(v) >= self.min_speed:
+                self._peak = v
+        elif v * self._peak > 0:                      # same direction
+            if abs(v) >= self.min_speed * self.hold_ratio:
+                if abs(v) > abs(self._peak):
+                    self._peak = v
+            else:
+                self._peak = 0.0
+        elif abs(v) >= self.min_speed:                # fast reversal: new swipe
+            self._peak = v
+        else:
+            self._peak = 0.0
+        return self._peak
 
 
 @dataclass
@@ -143,19 +195,27 @@ class Hand:
     wrist: tuple[float, float]          # normalized image coordinates
     pinch_d: float | None = None        # thumb-tip/index-tip distance / palm length
     index_ext: float | None = None      # index-tip/wrist distance / palm length
+    others_ext: float | None = None     # largest of middle/ring/pinky tip/wrist / palm length
+    tip_y: float | None = None          # index fingertip y (normalized, 0 = top)
+    scale: float | None = None          # palm length in normalized image units
 
     def control_label(self) -> str:
-        """The label this hand contributes: PINCH pose beats the recognizer's
-        label; non-control gestures collapse to NONE."""
-        if (self.pinch_d is not None and self.index_ext is not None
-                and self.pinch_d < PINCH_TOUCH and self.index_ext > PINCH_INDEX_MIN_EXT):
+        """The action pose this hand shows, from landmarks: PINCH (thumb and
+        index tips touching, index extended), POINT (index extended, other
+        fingers curled), else NONE. The recognizer's label is not used."""
+        if self.pinch_d is None or self.index_ext is None:
+            return NONE
+        if self.pinch_d < PINCH_TOUCH and self.index_ext > PINCH_INDEX_MIN_EXT:
             return PINCH
-        return self.label if self.label in ACTION_LABELS else NONE
+        if (self.others_ext is not None and self.index_ext > POINT_INDEX_MIN_EXT
+                and self.others_ext < POINT_OTHERS_MAX_EXT):
+            return POINT
+        return NONE
 
     def mode_label(self) -> str:
-        """FIST / PALM if this hand shows one (and is not in pinch pose), else
-        NONE. Only meaningful when combined across both hands."""
-        if self.control_label() == PINCH:
+        """FIST / PALM if this hand shows one (and is not in an action pose),
+        else NONE. Only meaningful when combined across both hands."""
+        if self.control_label() != NONE:
             return NONE
         return self.label if self.label in MODE_LABELS else NONE
 
@@ -184,14 +244,17 @@ def hand_from_landmarks(label: str, score: float, lms) -> Hand:
         return Hand(label, score, wrist)
     return Hand(label, score, wrist,
                 pinch_d=dist(lms[4], lms[8]) / scale,
-                index_ext=dist(lms[8], lms[0]) / scale)
+                index_ext=dist(lms[8], lms[0]) / scale,
+                others_ext=max(dist(lms[i], lms[0]) for i in (12, 16, 20)) / scale,
+                tip_y=lms[8].y,
+                scale=scale)
 
 
 class HandSelector:
     """Picks the single hand that controls the tool; the other is ignored.
 
-    No owner yet: candidates are hands showing an action gesture (thumb up/
-    down or pinch). Fist and palm are never candidates: they only matter when
+    No owner yet: candidates are hands showing an action pose (pointing or
+    pinch). Fist and palm are never candidates: they only matter when
     both hands show them (see both_hands_mode). Highest recognizer score wins,
     and a candidate near last frame's candidate is preferred. Once the
     debouncer confirms a gesture, the hand that produced it becomes the owner
@@ -271,16 +334,14 @@ class ZoomTracker:
 class ScrollState:
     """Shared between the main (vision) thread and the scroll thread."""
     lock: threading.Lock = field(default_factory=threading.Lock)
-    direction: int = 0              # +1 = up, -1 = down, 0 = not scrolling
-    started_at: float = 0.0         # monotonic time the current hold began
-    pending_nudge: int = 0          # signed px to emit once, then cleared
+    velocity: float = 0.0   # px/s; positive = scroll up. Set by swipes, decayed by the scroll thread
 
 
 class Controller:
     """Confirmed gestures -> enabled flag + scroll/zoom intent. Starts disabled.
 
     Two independent gesture streams:
-    - `label` (active hand: thumbs / pinch) -> scroll and zoom
+    - `label` (active hand: point / pinch) -> swipe scroll and zoom
     - `both` (BOTH_FISTS / BOTH_PALMS, from both_hands_mode) -> disable / enable,
       held for MODE_CONFIRM_FRAMES.
 
@@ -288,25 +349,29 @@ class Controller:
     returned events contain "ENABLED" / "DISABLED" when the state flips.
     """
 
-    def __init__(self, state: ScrollState):
+    def __init__(self, state: ScrollState, zoom_enabled: bool = True):
         self.state = state
+        self.zoom_enabled = zoom_enabled    # False: pinch is still recognized but does nothing
         self.debouncer = GestureDebouncer()
         self.mode_debouncer = GestureDebouncer(confirm=MODE_CONFIRM_FRAMES)
         self.zoom = ZoomTracker()
+        self.swipe = SwipeTracker()
         self.enabled = False
         self.last_zoom = 0
         self._pinch_exit_n = 0
+        self._swiping = False
 
     def step(self, label: str, now: float, pinch_d: float | None = None,
-             both: str = NONE) -> list[str]:
+             both: str = NONE, tip: tuple[float, float] | None = None) -> list[str]:
         """Feed one frame: the active hand's label (and its pinch distance, if
-        known) plus the both-hands mode; returns human-readable events."""
+        known), the both-hands mode, and the active index fingertip as
+        (y, palm_length); returns human-readable events."""
         events: list[str] = []
         self.last_zoom = 0
 
         # Zoom mode survives while the fingers spread: the hand is still there
-        # (pinch_d known) but shows no control gesture. Other labels (hand lost,
-        # or a stable fist/palm/thumb) end it after ZOOM_EXIT_FRAMES frames.
+        # (pinch_d known) but shows no action pose. Other labels (hand lost, or
+        # a stable pointing pose) end it after ZOOM_EXIT_FRAMES frames.
         if self.debouncer.confirmed == PINCH:
             if label == PINCH or (label == NONE and pinch_d is not None):
                 label = PINCH
@@ -335,7 +400,7 @@ class Controller:
                 self.enabled = False
                 events.append("DISABLED")
 
-        if self.enabled and confirmed == PINCH:
+        if self.enabled and self.zoom_enabled and confirmed == PINCH:
             if pinch_d is not None:
                 self.last_zoom = self.zoom.update(pinch_d, now)
                 if self.last_zoom:
@@ -343,26 +408,61 @@ class Controller:
         else:
             self.zoom.reset()
 
-        desired = 0
-        if self.enabled:
-            desired = {THUMB_UP: 1, THUMB_DOWN: -1}.get(confirmed, 0)
+        flick = 0.0
+        if self.enabled and confirmed == POINT and tip is not None:
+            flick = self.swipe.update(tip[0], tip[1], now)
+        else:
+            self.swipe.reset()
 
-        with self.state.lock:
-            if desired != self.state.direction:
-                self.state.direction = desired
-                if desired:
-                    self.state.started_at = now
-                    self.state.pending_nudge = desired * NUDGE_PX
-                    events.append(f"SCROLL {'up' if desired > 0 else 'down'} started")
-                else:
-                    self.state.pending_nudge = 0
-                    events.append("SCROLL stopped")
+        if flick:
+            # Finger moving down drags the page down: the view moves toward
+            # earlier content, i.e. scroll up (positive velocity).
+            velocity = max(-FLICK_MAX_VELOCITY, min(FLICK_MAX_VELOCITY, flick * FLICK_GAIN))
+            with self.state.lock:
+                self.state.velocity = velocity
+            if not self._swiping:
+                self._swiping = True
+                events.append(f"SCROLL {'up' if velocity > 0 else 'down'} (swipe)")
+        else:
+            self._swiping = False
+
+        if not self.enabled:
+            with self.state.lock:
+                self.state.velocity = 0.0   # disabling stops any coasting at once
         return events
+
+
+REMOTE_CAMERA_WORDS = ("iphone", "ipad", "continuity", "desk view")
+BUILTIN_CAMERA_WORDS = ("facetime", "built-in", "builtin")
+
+
+def choose_camera(cameras: list[tuple[int, str]]) -> int | None:
+    """Pick the Mac's own camera from (index, name) pairs. Prefers a device
+    named like a built-in camera; otherwise the first one that is not an
+    iPhone/iPad (Continuity Camera) or Desk View. None if nothing qualifies."""
+    local = [(i, n) for i, n in cameras
+             if not any(w in n.lower() for w in REMOTE_CAMERA_WORDS)]
+    for i, n in local:
+        if any(w in n.lower() for w in BUILTIN_CAMERA_WORDS):
+            return i
+    return local[0][0] if local else None
 
 
 # ---------------------------------------------------------------------------
 # Edges: Quartz output, scroll thread, camera + MediaPipe
 # ---------------------------------------------------------------------------
+def list_cameras() -> list[tuple[int, str]] | None:
+    """(OpenCV index, name) for each video device, in the order OpenCV's
+    AVFoundation backend enumerates them. None if AVFoundation is unavailable."""
+    try:
+        import AVFoundation as AVF
+    except ImportError:
+        return None
+    devices = list(AVF.AVCaptureDevice.devicesWithMediaType_(AVF.AVMediaTypeVideo) or [])
+    devices += list(AVF.AVCaptureDevice.devicesWithMediaType_(AVF.AVMediaTypeMuxed) or [])
+    return [(i, str(d.localizedName())) for i, d in enumerate(devices)]
+
+
 def post_scroll(Quartz, pixels: int) -> None:
     """Post one vertical pixel-unit scroll event. Positive = wheel up."""
     if pixels == 0:
@@ -414,36 +514,35 @@ def hands_from_result(result) -> list[Hand]:
 
 def scroll_loop(state: ScrollState, stop: threading.Event, invert: bool,
                 speed_scale: float = 1.0) -> None:
+    """Emit scroll events for the shared velocity, which decays exponentially
+    (momentum). The distance per tick is the exact integral of the decay, so
+    the total scrolled does not depend on the tick rate."""
     import Quartz
 
     sign = -1 if invert else 1
-    ramp = ScrollRamp(SPEED_MIN * speed_scale, SPEED_MAX * speed_scale)
     period = 1.0 / EMIT_HZ
     carry = 0.0
     last = time.monotonic()
-    last_dir = 0
 
     while not stop.wait(period):
         now = time.monotonic()
         dt = min(now - last, 0.1)
         last = now
 
+        decay = math.exp(-dt / MOMENTUM_TAU)
         with state.lock:
-            direction = state.direction
-            started = state.started_at
-            nudge = state.pending_nudge
-            state.pending_nudge = 0
-
-        if direction != last_dir:
+            v = state.velocity
+            if v != 0.0:
+                nv = v * decay
+                state.velocity = 0.0 if abs(nv) < MOMENTUM_STOP else nv
+        if v == 0.0:
             carry = 0.0
-            last_dir = direction
-        if direction == 0:
             continue
 
-        carry += ramp.speed(now - started) * dt * direction
+        carry += v * MOMENTUM_TAU * (1.0 - decay) * speed_scale
         whole = int(carry)  # truncates toward zero; remainder carries over
         carry -= whole
-        post_scroll(Quartz, sign * (whole + int(nudge * speed_scale)))
+        post_scroll(Quartz, sign * whole)
 
 
 def check_accessibility() -> bool:
@@ -457,17 +556,23 @@ def check_accessibility() -> bool:
 
 def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description="Hand-gesture scroller for macOS")
-    p.add_argument("--camera", type=int, default=0, help="camera index (default 0)")
+    p.add_argument("--camera", type=int, default=None,
+                   help="camera index (default: auto-pick the Mac's built-in camera, "
+                        "never an iPhone; see --list-cameras)")
+    p.add_argument("--list-cameras", action="store_true",
+                   help="print the available cameras and their indexes, then exit")
     p.add_argument("--model", type=Path, default=DEFAULT_MODEL,
                    help=f"path to gesture_recognizer.task (default {DEFAULT_MODEL})")
     p.add_argument("--invert", action="store_true", help="flip scroll direction")
     p.add_argument("--speed-scale", type=float, default=1.0,
-                   help="multiply scroll speeds and nudge (default 1.0; 0.5 = half speed)")
+                   help="multiply scroll distance (default 1.0; 0.5 = half as far)")
+    p.add_argument("--zoom", action="store_true",
+                   help="turn on pinch zoom (Cmd+= / Cmd+-); off by default for now")
     p.add_argument("--no-sound", action="store_true",
                    help="do not play the enable/disable sounds")
     p.add_argument("--verbose", action="store_true", help="log hand found/lost")
-    p.add_argument("--debug-pinch", action="store_true",
-                   help="print pinch metrics ~3x/s while a hand is visible (for tuning)")
+    p.add_argument("--debug", "--debug-pinch", dest="debug", action="store_true",
+                   help="print hand pose / swipe metrics ~3x/s while a hand is visible (for tuning)")
     p.add_argument("--ignore-accessibility-check", action="store_true",
                    help="continue even if Accessibility permission looks missing")
     return p.parse_args()
@@ -475,6 +580,17 @@ def parse_args() -> argparse.Namespace:
 
 def main() -> int:
     args = parse_args()
+
+    cameras = list_cameras()
+    if args.list_cameras:
+        if cameras is None:
+            log("ERROR: AVFoundation is not installed; run: pip install -r requirements.txt")
+            return 2
+        for i, name in cameras:
+            log(f"camera {i}: {name}")
+        if not cameras:
+            log("no cameras found")
+        return 0
 
     if not args.model.is_file():
         log(f"ERROR: model not found at {args.model}")
@@ -494,6 +610,21 @@ def main() -> int:
     from mediapipe.tasks import python as mp_python
     from mediapipe.tasks.python import vision
 
+    if args.camera is None:
+        if cameras is None:
+            log("WARNING: AVFoundation not installed, so cameras can't be told apart; "
+                "using index 0 (run: pip install -r requirements.txt)")
+            args.camera = 0
+        else:
+            args.camera = choose_camera(cameras)
+            if args.camera is None:
+                log("ERROR: no built-in camera found. Cameras seen: "
+                    + (", ".join(f"{i}={n}" for i, n in cameras) or "none")
+                    + ". Pass --camera N to pick one anyway.")
+                return 3
+    names = dict(cameras or [])
+    log(f"camera {args.camera}: {names.get(args.camera, 'unknown')}")
+
     cap = cv2.VideoCapture(args.camera, cv2.CAP_AVFOUNDATION)
     cap.set(cv2.CAP_PROP_FRAME_WIDTH, CAMERA_WIDTH)
     cap.set(cv2.CAP_PROP_FRAME_HEIGHT, CAMERA_HEIGHT)
@@ -501,8 +632,9 @@ def main() -> int:
     ok, _ = cap.read() if cap.isOpened() else (False, None)
     if not ok:
         cap.release()
-        log(f"ERROR: cannot read from camera {args.camera}. Try --camera N, and check "
-            "Camera permission for your terminal in System Settings > Privacy & Security.")
+        log(f"ERROR: cannot read from camera {args.camera}. See --list-cameras and --camera N, "
+            "check that no other app is using it, and check Camera permission for your "
+            "terminal in System Settings > Privacy & Security.")
         return 3
 
     recognizer = vision.GestureRecognizer.create_from_options(
@@ -519,7 +651,7 @@ def main() -> int:
     signal.signal(signal.SIGTERM, lambda *_: stop.set())
 
     state = ScrollState()
-    controller = Controller(state)
+    controller = Controller(state, zoom_enabled=args.zoom)
     selector = HandSelector()
     scroller = threading.Thread(target=scroll_loop,
                                 args=(state, stop, args.invert, args.speed_scale),
@@ -527,7 +659,7 @@ def main() -> int:
     scroller.start()
 
     log(f"started: camera={args.camera} model={args.model.name} invert={args.invert} "
-        f"speed_scale={args.speed_scale}")
+        f"speed_scale={args.speed_scale} zoom={'on' if args.zoom else 'off'}")
     log("DISABLED (show BOTH open palms to enable, BOTH fists to disable; Ctrl+C to quit)")
 
     exit_code = 0
@@ -564,17 +696,23 @@ def main() -> int:
                 log("hand found" if hand_present else "hand lost")
 
             now = time.monotonic()
-            if args.debug_pinch and hands and now - last_debug >= 0.33:
+            debug_now = args.debug and bool(hands) and now - last_debug >= 0.33
+            if debug_now:
                 last_debug = now
                 for h in hands:
-                    d = "n/a" if h.pinch_d is None else f"{h.pinch_d:.2f}"
-                    e = "n/a" if h.index_ext is None else f"{h.index_ext:.2f}"
+                    fmt = lambda v: "n/a" if v is None else f"{v:.2f}"
                     mark = "*" if h is picked else " "
-                    log(f"{mark}hand label={h.label} d={d} ext={e} -> "
-                        f"{h.control_label()} (mode {h.mode_label()})")
+                    log(f"{mark}hand label={h.label} d={fmt(h.pinch_d)} ext={fmt(h.index_ext)} "
+                        f"others={fmt(h.others_ext)} -> {h.control_label()} "
+                        f"(mode {h.mode_label()})")
 
+            tip = (picked.tip_y, picked.scale) if picked and picked.tip_y is not None \
+                and picked.scale is not None else None
             events = controller.step(label, now, picked.pinch_d if picked else None,
-                                     both_hands_mode(hands))
+                                     both_hands_mode(hands), tip)
+            if debug_now and controller.debouncer.confirmed == POINT:
+                log(f" swipe v={controller.swipe.speed:+.1f} palms/s "
+                    f"(needs |v| >= {SWIPE_MIN_SPEED}); velocity={state.velocity:+.0f} px/s")
             selector.commit(picked, controller.debouncer.confirmed)
             if controller.last_zoom:
                 post_zoom(Quartz, controller.last_zoom)
@@ -589,8 +727,7 @@ def main() -> int:
                     log(event)
     finally:
         with state.lock:
-            state.direction = 0
-            state.pending_nudge = 0
+            state.velocity = 0.0
         stop.set()
         scroller.join(timeout=1.0)
         cap.release()

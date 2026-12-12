@@ -7,9 +7,12 @@ import unittest
 
 import scroller as s
 from scroller import (
-    BOTH_FISTS, BOTH_PALMS, FIST, NONE, PALM, THUMB_DOWN, THUMB_UP,
-    Controller, GestureDebouncer, ScrollRamp, ScrollState,
+    BOTH_FISTS, BOTH_PALMS, FIST, NONE, PALM, POINT,
+    Controller, GestureDebouncer, ScrollState, SwipeTracker,
 )
+
+FPS_DT = 1 / 30
+PALM_LEN = 0.1   # palm length used by the swipe tests (normalized image units)
 
 
 def feed(deb, label, n):
@@ -19,63 +22,112 @@ def feed(deb, label, n):
 
 class DebouncerTests(unittest.TestCase):
     def test_confirms_after_exactly_confirm_frames(self):
-        out = feed(GestureDebouncer(), THUMB_UP, s.CONFIRM_FRAMES)
+        out = feed(GestureDebouncer(), POINT, s.CONFIRM_FRAMES)
         self.assertEqual(out[:-1], [NONE] * (s.CONFIRM_FRAMES - 1))
-        self.assertEqual(out[-1], THUMB_UP)
+        self.assertEqual(out[-1], POINT)
 
     def test_interrupted_run_does_not_confirm(self):
         d = GestureDebouncer()
-        feed(d, THUMB_UP, s.CONFIRM_FRAMES - 1)
+        feed(d, POINT, s.CONFIRM_FRAMES - 1)
         d.update(NONE)
-        feed(d, THUMB_UP, s.CONFIRM_FRAMES - 1)
+        feed(d, POINT, s.CONFIRM_FRAMES - 1)
         self.assertEqual(d.confirmed, NONE)
 
     def test_single_frame_flicker_keeps_confirmed(self):
         d = GestureDebouncer()
-        feed(d, THUMB_UP, s.CONFIRM_FRAMES)
-        self.assertEqual(d.update(NONE), THUMB_UP)
-        self.assertEqual(d.update(THUMB_UP), THUMB_UP)
+        feed(d, POINT, s.CONFIRM_FRAMES)
+        self.assertEqual(d.update(NONE), POINT)
+        self.assertEqual(d.update(POINT), POINT)
         # the flicker must not leave a half-counted release behind
-        self.assertEqual(d.update(NONE), THUMB_UP)
+        self.assertEqual(d.update(NONE), POINT)
 
     def test_releases_after_release_frames(self):
         d = GestureDebouncer()
-        feed(d, THUMB_UP, s.CONFIRM_FRAMES)
+        feed(d, POINT, s.CONFIRM_FRAMES)
         out = feed(d, NONE, s.RELEASE_FRAMES)
-        self.assertEqual(out[:-1], [THUMB_UP] * (s.RELEASE_FRAMES - 1))
+        self.assertEqual(out[:-1], [POINT] * (s.RELEASE_FRAMES - 1))
         self.assertEqual(out[-1], NONE)
 
     def test_switch_passes_through_idle_then_confirms(self):
         d = GestureDebouncer()
-        feed(d, THUMB_UP, s.CONFIRM_FRAMES)
-        out = feed(d, THUMB_DOWN, s.CONFIRM_FRAMES)
-        self.assertEqual(out[0], THUMB_UP)      # not replaced immediately
+        feed(d, POINT, s.CONFIRM_FRAMES)
+        out = feed(d, s.PINCH, s.CONFIRM_FRAMES)
+        self.assertEqual(out[0], POINT)                    # not replaced immediately
         self.assertEqual(out[s.RELEASE_FRAMES - 1], NONE)  # idle in between
-        self.assertEqual(out[-1], THUMB_DOWN)
+        self.assertEqual(out[-1], s.PINCH)
 
     def test_none_stays_none(self):
         self.assertEqual(set(feed(GestureDebouncer(), NONE, 20)), {NONE})
 
 
-class RampTests(unittest.TestCase):
+class SwipeTrackerTests(unittest.TestCase):
+    """ema=1.0 makes the smoothed speed equal the instantaneous speed."""
+
     def setUp(self):
-        self.r = ScrollRamp(400.0, 3000.0, 2.0)
+        self.sw = SwipeTracker(min_speed=3.0, hold_ratio=0.6, ema=1.0, max_gap=0.2)
+        self.y = 0.5
+        self.t = 10.0
 
-    def test_endpoints_and_midpoint(self):
-        self.assertAlmostEqual(self.r.speed(0), 400.0)
-        self.assertAlmostEqual(self.r.speed(1.0), 1700.0)
-        self.assertAlmostEqual(self.r.speed(2.0), 3000.0)
+    def move(self, speed):
+        """One frame moving the fingertip at `speed` palm lengths/s (+ = down)."""
+        self.t += FPS_DT
+        self.y += speed * PALM_LEN * FPS_DT
+        return self.sw.update(self.y, PALM_LEN, self.t)
 
-    def test_clamped(self):
-        self.assertAlmostEqual(self.r.speed(-5), 400.0)
-        self.assertAlmostEqual(self.r.speed(60), 3000.0)
+    def test_first_sample_never_swipes(self):
+        self.assertEqual(self.sw.update(0.5, PALM_LEN, 1.0), 0.0)
 
-    def test_monotonic(self):
-        speeds = [self.r.speed(t / 10) for t in range(0, 31)]
-        self.assertEqual(speeds, sorted(speeds))
+    def test_fast_down_is_positive_swipe(self):
+        self.move(0)
+        self.assertAlmostEqual(self.move(6.0), 6.0, places=5)
 
-    def test_zero_length_ramp_does_not_divide_by_zero(self):
-        self.assertAlmostEqual(ScrollRamp(1, 9, 0).speed(5), 1.0)  # falls back to min
+    def test_fast_up_is_negative_swipe(self):
+        self.move(0)
+        self.assertAlmostEqual(self.move(-6.0), -6.0, places=5)
+
+    def test_slow_motion_is_ignored(self):
+        self.move(0)
+        for sp in (1.0, 1.5, 2.9, -2.9, -1.0):
+            self.assertEqual(self.move(sp), 0.0)
+
+    def test_swipe_continues_above_hold_threshold_then_ends(self):
+        self.move(0)
+        self.assertNotEqual(self.move(6.0), 0.0)
+        self.assertNotEqual(self.move(2.0), 0.0)   # below 3.0 but above 0.6 * 3.0 = 1.8
+        self.assertEqual(self.move(1.0), 0.0)       # swipe over
+
+    def test_peak_tracks_the_fastest_point(self):
+        self.move(0)
+        peaks = [self.move(sp) for sp in (4.0, 7.0, 5.0)]
+        self.assertAlmostEqual(peaks[0], 4.0, places=5)
+        self.assertAlmostEqual(peaks[1], 7.0, places=5)
+        self.assertAlmostEqual(peaks[2], 7.0, places=5)   # slowing keeps the peak
+
+    def test_slow_return_after_swipe_is_ignored(self):
+        self.move(0)
+        self.move(6.0)
+        self.assertEqual(self.move(1.0), 0.0)       # swipe ends
+        for _ in range(10):
+            self.assertEqual(self.move(-1.5), 0.0)  # drifting back: no new swipe
+
+    def test_fast_reversal_starts_a_new_swipe(self):
+        self.move(0)
+        self.move(6.0)
+        self.assertAlmostEqual(self.move(-6.0), -6.0, places=5)
+
+    def test_gap_in_samples_restarts_tracking(self):
+        self.move(0)
+        self.move(6.0)
+        self.t += 1.0                                # hand vanished for a second
+        self.assertEqual(self.sw.update(self.y + 0.3, PALM_LEN, self.t), 0.0)
+        self.assertEqual(self.sw.speed, 0.0)
+
+    def test_reset_forgets_everything(self):
+        self.move(0)
+        self.move(6.0)
+        self.sw.reset()
+        self.assertEqual(self.move(0), 0.0)
+        self.assertEqual(self.sw.speed, 0.0)
 
 
 class ControllerTests(unittest.TestCase):
@@ -83,24 +135,36 @@ class ControllerTests(unittest.TestCase):
         self.state = ScrollState()
         self.c = Controller(self.state)
         self.t = 100.0
+        self.y = 0.5
 
     def feed(self, label, n, both=NONE):
         events = []
         for _ in range(n):
-            self.t += 1 / 30
+            self.t += FPS_DT
             events += self.c.step(label, self.t, None, both)
+        return events
+
+    def point(self, n, speed=0.0):
+        """Pointing hand whose fingertip moves at `speed` palm lengths/s (+ = down)."""
+        events = []
+        for _ in range(n):
+            self.t += FPS_DT
+            self.y += speed * PALM_LEN * FPS_DT
+            events += self.c.step(POINT, self.t, None, NONE, (self.y, PALM_LEN))
         return events
 
     def enable(self):
         self.feed(NONE, s.MODE_CONFIRM_FRAMES, both=BOTH_PALMS)
         self.assertTrue(self.c.enabled)
 
-    def test_starts_disabled_and_ignores_thumbs(self):
+    def start_pointing(self):
+        self.enable()
+        self.point(s.CONFIRM_FRAMES)             # confirm the pose, fingertip still
+        self.assertEqual(self.c.debouncer.confirmed, POINT)
+
+    # --- enable / disable (both hands) ---------------------------------
+    def test_starts_disabled(self):
         self.assertFalse(self.c.enabled)
-        events = self.feed(THUMB_UP, 10)
-        self.assertEqual(self.state.direction, 0)
-        self.assertEqual(self.state.pending_nudge, 0)
-        self.assertNotIn("SCROLL up started", events)
 
     def test_both_palms_enable(self):
         events = self.feed(NONE, s.MODE_CONFIRM_FRAMES, both=BOTH_PALMS)
@@ -141,77 +205,121 @@ class ControllerTests(unittest.TestCase):
         self.assertIn("DISABLED", off)
         self.assertNotIn("ENABLED", off)
 
-    def test_thumb_up_scrolls_with_nudge(self):
-        self.enable()
-        events = self.feed(THUMB_UP, s.CONFIRM_FRAMES)
-        self.assertEqual(self.state.direction, 1)
-        self.assertEqual(self.state.pending_nudge, s.NUDGE_PX)
-        self.assertIn("SCROLL up started", events)
+    # --- swipe scrolling -----------------------------------------------
+    def test_fingertip_moving_down_scrolls_up(self):
+        self.start_pointing()
+        events = self.point(5, speed=8.0)
+        self.assertGreater(self.state.velocity, 0)            # positive = scroll up
+        self.assertLessEqual(self.state.velocity, s.FLICK_MAX_VELOCITY)
+        self.assertIn("SCROLL up (swipe)", events)
 
-    def test_thumb_down_scrolls_negative(self):
-        self.enable()
-        events = self.feed(THUMB_DOWN, s.CONFIRM_FRAMES)
-        self.assertEqual(self.state.direction, -1)
-        self.assertEqual(self.state.pending_nudge, -s.NUDGE_PX)
-        self.assertIn("SCROLL down started", events)
+    def test_fingertip_moving_up_scrolls_down(self):
+        self.start_pointing()
+        events = self.point(5, speed=-8.0)
+        self.assertLess(self.state.velocity, 0)
+        self.assertIn("SCROLL down (swipe)", events)
 
-    def test_held_thumb_starts_only_once(self):
-        self.enable()
-        events = self.feed(THUMB_UP, 60)
-        self.assertEqual(events.count("SCROLL up started"), 1)
+    def test_faster_swipe_gives_faster_scroll(self):
+        self.start_pointing()
+        self.point(6, speed=5.0)
+        slow = self.state.velocity
+        self.setUp()
+        self.start_pointing()
+        self.point(6, speed=10.0)
+        self.assertGreater(self.state.velocity, slow)
 
-    def test_both_fists_disable_and_stop_scroll(self):
-        self.enable()
-        self.feed(THUMB_UP, s.CONFIRM_FRAMES)
-        # a fist is no action gesture, so the active hand's label goes idle
-        events = self.feed(NONE, s.MODE_CONFIRM_FRAMES, both=BOTH_FISTS)
-        self.assertFalse(self.c.enabled)
-        self.assertEqual(self.state.direction, 0)
-        self.assertIn("SCROLL stopped", events)
-        self.assertIn("DISABLED", events)
+    def test_velocity_is_capped(self):
+        self.start_pointing()
+        self.point(10, speed=60.0)
+        self.assertAlmostEqual(self.state.velocity, s.FLICK_MAX_VELOCITY)
 
-    def test_thumbs_ignored_after_disable_until_both_palms(self):
-        self.enable()
+    def test_slow_motion_does_not_scroll(self):
+        self.start_pointing()
+        events = self.point(15, speed=1.5)
+        self.assertEqual(self.state.velocity, 0)
+        self.assertFalse([e for e in events if e.startswith("SCROLL")])
+
+    def test_swipe_event_logged_once_per_swipe(self):
+        self.start_pointing()
+        events = self.point(10, speed=8.0)
+        self.assertEqual(len([e for e in events if e.startswith("SCROLL")]), 1)
+
+    def test_slow_return_stroke_does_not_undo_the_scroll(self):
+        self.start_pointing()
+        self.point(5, speed=8.0)
+        after_swipe = self.state.velocity
+        self.point(10, speed=-1.5)                            # hand drifts back, slowly
+        self.assertAlmostEqual(self.state.velocity, after_swipe)
+
+    def test_second_swipe_continues_scrolling(self):
+        self.start_pointing()
+        self.point(5, speed=8.0)
+        self.point(10, speed=-1.5)                            # slow return
+        self.state.velocity = 0.0                             # as if momentum finished
+        self.point(5, speed=8.0)                              # swipe again
+        self.assertGreater(self.state.velocity, 0)
+
+    def test_fast_reversal_flips_direction(self):
+        self.start_pointing()
+        self.point(5, speed=8.0)
+        self.point(6, speed=-8.0)
+        self.assertLess(self.state.velocity, 0)
+
+    def test_dropping_the_hand_keeps_coasting(self):
+        self.start_pointing()
+        self.point(5, speed=8.0)
+        coasting = self.state.velocity
+        self.feed(NONE, 5)
+        self.assertEqual(self.state.velocity, coasting)       # decay is the scroll thread's job
+
+    def test_swipe_ignored_while_disabled(self):
+        self.point(s.CONFIRM_FRAMES)
+        self.point(8, speed=8.0)
+        self.assertEqual(self.state.velocity, 0)
+
+    def test_disabling_stops_coasting_at_once(self):
+        self.start_pointing()
+        self.point(5, speed=8.0)
+        self.assertNotEqual(self.state.velocity, 0)
         self.feed(NONE, s.MODE_CONFIRM_FRAMES, both=BOTH_FISTS)
-        self.feed(THUMB_UP, 10)
-        self.assertEqual(self.state.direction, 0)
-        self.enable()
-        self.feed(THUMB_UP, s.CONFIRM_FRAMES)
-        self.assertEqual(self.state.direction, 1)
+        self.assertFalse(self.c.enabled)
+        self.assertEqual(self.state.velocity, 0)
 
-    def test_hand_loss_stops_scroll_but_keeps_enabled(self):
+    def test_swipe_needs_the_pose_to_be_confirmed(self):
         self.enable()
-        self.feed(THUMB_UP, s.CONFIRM_FRAMES)
-        events = self.feed(NONE, s.RELEASE_FRAMES)
-        self.assertEqual(self.state.direction, 0)
-        self.assertIn("SCROLL stopped", events)
-        self.assertTrue(self.c.enabled)
+        self.point(s.CONFIRM_FRAMES - 1, speed=8.0)           # not confirmed yet
+        self.assertEqual(self.state.velocity, 0)
 
-    def test_flicker_does_not_restart_ramp(self):
-        self.enable()
-        self.feed(THUMB_UP, s.CONFIRM_FRAMES)
-        started = self.state.started_at
-        self.feed(NONE, 1)
-        self.feed(THUMB_UP, 5)
-        self.assertEqual(self.state.direction, 1)
-        self.assertEqual(self.state.started_at, started)
+    def test_no_fingertip_no_swipe(self):
+        self.start_pointing()
+        for _ in range(6):
+            self.t += FPS_DT
+            self.c.step(POINT, self.t, None, NONE, None)
+        self.assertEqual(self.state.velocity, 0)
 
-    def test_direction_switch_resets_ramp_and_flips_nudge(self):
-        self.enable()
-        self.feed(THUMB_UP, s.CONFIRM_FRAMES)
-        first_start = self.state.started_at
-        self.state.pending_nudge = 0  # as if the scroll thread consumed it
-        self.feed(THUMB_DOWN, s.CONFIRM_FRAMES)
-        self.assertEqual(self.state.direction, -1)
-        self.assertEqual(self.state.pending_nudge, -s.NUDGE_PX)
-        self.assertGreater(self.state.started_at, first_start)
 
-    def test_stop_clears_unconsumed_nudge(self):
-        self.enable()
-        self.feed(THUMB_UP, s.CONFIRM_FRAMES)
-        self.assertNotEqual(self.state.pending_nudge, 0)
-        self.feed(NONE, s.RELEASE_FRAMES)
-        self.assertEqual(self.state.pending_nudge, 0)
+class ChooseCameraTests(unittest.TestCase):
+    def test_prefers_builtin_over_iphone_even_when_iphone_is_first(self):
+        cams = [(0, "Ibrahim's iPhone Camera"), (1, "FaceTime HD Camera")]
+        self.assertEqual(s.choose_camera(cams), 1)
+
+    def test_skips_desk_view_and_continuity(self):
+        cams = [(0, "Desk View Camera"), (1, "Continuity Camera"), (2, "FaceTime HD Camera")]
+        self.assertEqual(s.choose_camera(cams), 2)
+
+    def test_builtin_name_beats_other_local_cameras(self):
+        cams = [(0, "Logitech C920"), (1, "FaceTime HD Camera")]
+        self.assertEqual(s.choose_camera(cams), 1)
+
+    def test_falls_back_to_first_non_iphone_camera(self):
+        cams = [(0, "iPad Camera"), (1, "Logitech C920")]
+        self.assertEqual(s.choose_camera(cams), 1)
+
+    def test_only_iphone_means_no_choice(self):
+        self.assertIsNone(s.choose_camera([(0, "Ibrahim's iPhone Camera")]))
+
+    def test_no_cameras(self):
+        self.assertIsNone(s.choose_camera([]))
 
 
 class P:
@@ -220,39 +328,77 @@ class P:
         self.x, self.y = x, y
 
 
-def make_landmarks(thumb_index_gap, index_reach):
+def make_landmarks(thumb_index_gap, index_reach, others_reach=0.9):
     """21 landmarks: wrist at (0.5, 0.9), middle MCP 0.1 above it (palm = 0.1).
     Index tip is `index_reach` palms from the wrist; thumb tip sits
-    `thumb_index_gap` palms to the side of the index tip."""
+    `thumb_index_gap` palms to the side of the index tip; middle/ring/pinky
+    tips are `others_reach` palms from the wrist."""
     lms = [P(0.5, 0.9) for _ in range(21)]
     lms[9] = P(0.5, 0.8)
     lms[8] = P(0.5, 0.9 - 0.1 * index_reach)
     lms[4] = P(0.5 + 0.1 * thumb_index_gap, 0.9 - 0.1 * index_reach)
+    for i in (12, 16, 20):
+        lms[i] = P(0.5, 0.9 - 0.1 * others_reach)
     return lms
 
 
-def hand(label="NONE", x=0.5, y=0.5, score=0.9, d=None, ext=None):
-    return s.Hand(label, score, (x, y), d, ext)
+def hand(label="NONE", x=0.5, y=0.5, score=0.9, d=None, ext=None, others=None):
+    return s.Hand(label, score, (x, y), d, ext, others)
+
+
+def pointer(x=0.5, score=0.9):
+    """A hand in the pointing pose (index out, others curled, thumb away)."""
+    return hand("None", x=x, score=score, d=0.8, ext=1.9, others=0.9)
 
 
 class HandMetricTests(unittest.TestCase):
     def test_metrics_are_normalized_by_palm_length(self):
-        h = s.hand_from_landmarks("None", 0.5, make_landmarks(0.5, 1.6))
+        h = s.hand_from_landmarks("None", 0.5, make_landmarks(0.5, 1.6, 1.1))
         self.assertAlmostEqual(h.pinch_d, 0.5, places=5)
         self.assertAlmostEqual(h.index_ext, 1.6, places=5)
+        self.assertAlmostEqual(h.others_ext, 1.1, places=5)
+        self.assertAlmostEqual(h.scale, 0.1, places=5)
+        self.assertAlmostEqual(h.tip_y, 0.9 - 0.16, places=5)
 
-    def test_touching_with_extended_index_is_pinch(self):
-        h = s.hand_from_landmarks("Closed_Fist", 0.9, make_landmarks(0.1, 1.5))
-        self.assertEqual(h.control_label(), s.PINCH)  # pose beats recognizer label
+    def test_index_out_others_curled_is_point(self):
+        h = s.hand_from_landmarks("None", 0.9, make_landmarks(0.8, 1.9, 0.9))
+        self.assertEqual(h.control_label(), POINT)
 
-    def test_touching_with_curled_index_is_not_pinch(self):
+    def test_point_does_not_depend_on_recognizer_label(self):
+        for lab in ("None", "Pointing_Up", "Closed_Fist", "Thumb_Up"):
+            h = s.hand_from_landmarks(lab, 0.9, make_landmarks(0.8, 1.9, 0.9))
+            self.assertEqual(h.control_label(), POINT, lab)
+
+    def test_open_hand_is_not_point(self):
+        h = s.hand_from_landmarks("Open_Palm", 0.9, make_landmarks(0.8, 1.9, 1.9))
+        self.assertEqual(h.control_label(), NONE)
+
+    def test_half_curled_other_finger_is_not_point(self):
+        h = s.hand_from_landmarks("None", 0.9, make_landmarks(0.8, 1.9, 1.5))
+        self.assertEqual(h.control_label(), NONE)
+
+    def test_curled_index_is_not_point(self):
+        h = s.hand_from_landmarks("None", 0.9, make_landmarks(0.8, 1.2, 0.9))
+        self.assertEqual(h.control_label(), NONE)
+
+    def test_touching_with_extended_index_is_pinch_not_point(self):
+        h = s.hand_from_landmarks("Closed_Fist", 0.9, make_landmarks(0.1, 1.6, 0.9))
+        self.assertEqual(h.control_label(), s.PINCH)
+
+    def test_touching_with_curled_index_is_neither(self):
         h = s.hand_from_landmarks("Closed_Fist", 0.9, make_landmarks(0.1, 0.9))
-        self.assertEqual(h.control_label(), NONE)   # a fist is never an action
+        self.assertEqual(h.control_label(), NONE)
         self.assertEqual(h.mode_label(), FIST)
 
-    def test_pinch_pose_is_not_a_fist_for_mode_purposes(self):
-        h = s.hand_from_landmarks("Closed_Fist", 0.9, make_landmarks(0.1, 1.5))
-        self.assertEqual(h.mode_label(), NONE)
+    def test_spread_without_point_pose_is_none(self):
+        h = s.hand_from_landmarks("None", 0.9, make_landmarks(0.8, 1.5, 1.5))
+        self.assertEqual(h.control_label(), NONE)
+
+    def test_action_pose_is_never_a_fist_or_palm_for_mode_purposes(self):
+        pinch = s.hand_from_landmarks("Closed_Fist", 0.9, make_landmarks(0.1, 1.6))
+        point = s.hand_from_landmarks("Closed_Fist", 0.9, make_landmarks(0.8, 1.9))
+        self.assertEqual(pinch.mode_label(), NONE)
+        self.assertEqual(point.mode_label(), NONE)
 
     def test_mode_label_only_for_fist_and_palm(self):
         self.assertEqual(hand("Closed_Fist").mode_label(), FIST)
@@ -260,22 +406,15 @@ class HandMetricTests(unittest.TestCase):
         for lab in ("Thumb_Up", "Victory", "None"):
             self.assertEqual(hand(lab).mode_label(), NONE)
 
-    def test_fist_and_palm_are_not_actions(self):
-        self.assertEqual(hand(FIST).control_label(), NONE)
-        self.assertEqual(hand(PALM).control_label(), NONE)
-
-    def test_spread_is_not_pinch(self):
-        h = s.hand_from_landmarks("None", 0.9, make_landmarks(0.8, 1.5))
-        self.assertEqual(h.control_label(), NONE)
-
-    def test_non_control_labels_collapse_to_none(self):
-        for lab in ("Victory", "Pointing_Up", "ILoveYou", "None"):
+    def test_recognizer_labels_alone_are_never_actions(self):
+        for lab in ("Thumb_Up", "Thumb_Down", "Pointing_Up", "Closed_Fist", "Open_Palm"):
             self.assertEqual(hand(lab).control_label(), NONE)
 
     def test_degenerate_hand_has_no_metrics(self):
         lms = [P(0.5, 0.5) for _ in range(21)]
         h = s.hand_from_landmarks("None", 0.5, lms)
         self.assertIsNone(h.pinch_d)
+        self.assertEqual(h.control_label(), NONE)
 
 
 class HandSelectorTests(unittest.TestCase):
@@ -285,41 +424,41 @@ class HandSelectorTests(unittest.TestCase):
 
     def test_gesture_hand_beats_resting_hand_either_order(self):
         sel = s.HandSelector()
-        rest, gest = hand("None", x=0.2), hand(THUMB_UP, x=0.8)
+        rest, gest = hand("None", x=0.2), pointer(x=0.8)
         self.assertIs(sel.pick([rest, gest]), gest)
         self.assertIs(sel.pick([gest, rest]), gest)
 
     def test_fist_and_palm_are_never_candidates(self):
         sel = s.HandSelector()
-        self.assertIsNone(sel.pick([hand(FIST, x=0.2), hand(PALM, x=0.8)]))
-        thumb = hand(THUMB_UP, x=0.8, score=0.5)
-        self.assertIs(sel.pick([hand(FIST, x=0.2, score=0.99), thumb]), thumb)
+        self.assertIsNone(sel.pick([hand("Closed_Fist", x=0.2), hand("Open_Palm", x=0.8)]))
+        p = pointer(x=0.8, score=0.5)
+        self.assertIs(sel.pick([hand("Closed_Fist", x=0.2, score=0.99), p]), p)
 
-    def test_owner_ignores_other_hands_fist(self):
+    def test_owner_ignores_other_hand(self):
         sel = s.HandSelector()
-        gest = hand(THUMB_UP, x=0.8)
+        gest = pointer(x=0.8)
         sel.pick([gest])
-        sel.commit(gest, THUMB_UP)               # debouncer confirmed -> owner
-        rest_fist = hand(FIST, x=0.1, score=0.99)
-        gest2 = hand(THUMB_UP, x=0.82)
-        self.assertIs(sel.pick([rest_fist, gest2]), gest2)
+        sel.commit(gest, POINT)                  # debouncer confirmed -> owner
+        other = pointer(x=0.1, score=0.99)       # even a perfect pointer on the other side
+        gest2 = pointer(x=0.82)
+        self.assertIs(sel.pick([other, gest2]), gest2)
 
     def test_owner_follows_moving_hand(self):
         sel = s.HandSelector()
-        h = hand(THUMB_UP, x=0.8)
-        sel.commit(sel.pick([h]), THUMB_UP)
+        h = pointer(x=0.8)
+        sel.commit(sel.pick([h]), POINT)
         for x in (0.7, 0.6, 0.5, 0.4):
-            h = hand(THUMB_UP, x=x)
-            self.assertIs(sel.pick([hand(FIST, x=0.05), h]), h)
-            sel.commit(h, THUMB_UP)
+            h = pointer(x=x)
+            self.assertIs(sel.pick([hand("Closed_Fist", x=0.05), h]), h)
+            sel.commit(h, POINT)
 
     def test_owner_hand_lost_returns_none_then_releases(self):
         sel = s.HandSelector()
-        g = hand(THUMB_UP, x=0.8)
-        sel.commit(sel.pick([g]), THUMB_UP)
-        self.assertIsNone(sel.pick([hand(FIST, x=0.1)]))   # other hand still ignored
+        g = pointer(x=0.8)
+        sel.commit(sel.pick([g]), POINT)
+        self.assertIsNone(sel.pick([pointer(x=0.1)]))      # other hand still ignored
         sel.commit(None, NONE)                              # confirmed gesture ended
-        other = hand(THUMB_DOWN, x=0.1)
+        other = pointer(x=0.1)
         self.assertIs(sel.pick([other]), other)             # now it may take over
 
 
@@ -339,7 +478,7 @@ class BothHandsModeTests(unittest.TestCase):
         self.assertEqual(s.both_hands_mode([hand(FIST, x=0.2), hand(PALM, x=0.8)]), NONE)
 
     def test_fist_plus_other_gesture_does_not_count(self):
-        self.assertEqual(s.both_hands_mode([hand(FIST, x=0.2), hand(THUMB_UP, x=0.8)]), NONE)
+        self.assertEqual(s.both_hands_mode([hand(FIST, x=0.2), pointer(x=0.8)]), NONE)
         self.assertEqual(s.both_hands_mode([hand(FIST, x=0.2), hand("None", x=0.8)]), NONE)
 
     def test_pinch_pose_does_not_count_as_fist(self):
@@ -387,6 +526,11 @@ class ZoomTrackerTests(unittest.TestCase):
         self.assertEqual(z.update(5.0, 1.0), 0)     # new reference, no step
 
 
+def ScrollerZoom():
+    """Deterministic tracker for controller tests (no smoothing)."""
+    return s.ZoomTracker(step=0.2, min_interval=0.0, ema=1.0, max_lag_steps=3)
+
+
 class PinchControllerTests(unittest.TestCase):
     def setUp(self):
         self.state = ScrollState()
@@ -394,7 +538,7 @@ class PinchControllerTests(unittest.TestCase):
         self.c.zoom = ScrollerZoom()
         self.t = 100.0
 
-    def feed(self, label, n, d=None, dt=1 / 30):
+    def feed(self, label, n, d=None, dt=FPS_DT):
         events = []
         zooms = []
         for _ in range(n):
@@ -405,7 +549,7 @@ class PinchControllerTests(unittest.TestCase):
 
     def enable(self):
         for _ in range(s.MODE_CONFIRM_FRAMES):
-            self.t += 1 / 30
+            self.t += FPS_DT
             self.c.step(NONE, self.t, None, BOTH_PALMS)
         self.assertTrue(self.c.enabled)
 
@@ -436,22 +580,24 @@ class PinchControllerTests(unittest.TestCase):
             total += sum(zooms)
         self.assertLessEqual(total, -2)
 
-    def test_pinch_mode_stops_scrolling_and_survives_short_flicker(self):
+    def test_pinch_mode_does_not_swipe_and_survives_short_flicker(self):
         self.enable()
-        self.feed(THUMB_UP, s.CONFIRM_FRAMES)
-        self.assertEqual(self.state.direction, 1)
+        for _ in range(s.CONFIRM_FRAMES):
+            self.t += FPS_DT
+            self.c.step(POINT, self.t, None, NONE, (0.5, PALM_LEN))
+        self.assertEqual(self.c.debouncer.confirmed, POINT)
         self.feed(s.PINCH, s.CONFIRM_FRAMES + 2, d=0.05)
-        self.assertEqual(self.state.direction, 0)
-        self.feed(THUMB_UP, s.ZOOM_EXIT_FRAMES - 1)  # flicker shorter than exit window
         self.assertEqual(self.c.debouncer.confirmed, s.PINCH)
-        self.assertEqual(self.state.direction, 0)
+        self.assertEqual(self.c.swipe.speed, 0.0)
+        self.feed(POINT, s.ZOOM_EXIT_FRAMES - 1)     # flicker shorter than exit window
+        self.assertEqual(self.c.debouncer.confirmed, s.PINCH)
+        self.assertEqual(self.state.velocity, 0)
 
     def test_stable_other_gesture_exits_zoom_mode(self):
         self.enable()
         self.feed(s.PINCH, s.CONFIRM_FRAMES, d=0.05)
-        self.feed(THUMB_UP, s.ZOOM_EXIT_FRAMES + s.CONFIRM_FRAMES + 2)
-        self.assertEqual(self.c.debouncer.confirmed, THUMB_UP)
-        self.assertEqual(self.state.direction, 1)
+        self.feed(POINT, s.ZOOM_EXIT_FRAMES + s.CONFIRM_FRAMES + 2)
+        self.assertEqual(self.c.debouncer.confirmed, POINT)
 
     def test_hand_loss_exits_zoom_mode(self):
         self.enable()
@@ -460,16 +606,27 @@ class PinchControllerTests(unittest.TestCase):
         self.assertEqual(self.c.debouncer.confirmed, NONE)
         self.assertTrue(self.c.enabled)
 
+    def test_zoom_off_does_nothing_but_still_claims_the_pinch(self):
+        c = Controller(ScrollState(), zoom_enabled=False)
+        c.zoom = ScrollerZoom()
+        t = 100.0
+        for _ in range(s.MODE_CONFIRM_FRAMES):
+            t += FPS_DT
+            c.step(NONE, t, None, BOTH_PALMS)
+        self.assertTrue(c.enabled)
+        events = []
+        for label, d in [(s.PINCH, 0.05)] * s.CONFIRM_FRAMES + [(NONE, 0.6)] * 6:
+            t += FPS_DT
+            events += c.step(label, t, d)
+            self.assertEqual(c.last_zoom, 0)
+        self.assertEqual(c.debouncer.confirmed, s.PINCH)      # pose still recognized
+        self.assertFalse([e for e in events if e.startswith("ZOOM")])
+
     def test_zoom_emits_log_event(self):
         self.enable()
         self.feed(s.PINCH, s.CONFIRM_FRAMES, d=0.05)
         events, _ = self.feed(NONE, 3, d=0.6)
         self.assertIn("ZOOM in", events)
-
-
-def ScrollerZoom():
-    """Deterministic tracker for controller tests (no smoothing)."""
-    return s.ZoomTracker(step=0.2, min_interval=0.0, ema=1.0, max_lag_steps=3)
 
 
 if __name__ == "__main__":
