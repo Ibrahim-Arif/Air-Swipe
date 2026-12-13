@@ -4,6 +4,7 @@ Run:  python -m unittest -v
 """
 
 import unittest
+from types import SimpleNamespace
 
 import scroller as s
 from scroller import (
@@ -485,6 +486,161 @@ class ControllerTests(unittest.TestCase):
             self.t += FPS_DT
             self.c.step(POINT, self.t, None, NONE, None)
         self.assertEqual(self.state.velocity, 0)
+
+
+class OneWayTrackerTests(unittest.TestCase):
+    def setUp(self):
+        self.sw = SwipeTracker(min_speed=3.0, hold_ratio=0.6, ema=1.0, max_gap=0.2, direction=-1)
+        self.y, self.t = 0.5, 10.0
+
+    def move(self, speed):
+        self.t += FPS_DT
+        self.y += speed * PALM_LEN * FPS_DT
+        return self.sw.update(self.y, PALM_LEN, self.t)
+
+    def test_swipes_its_own_way(self):
+        self.move(0)
+        self.assertAlmostEqual(self.move(-5.0), -5.0, places=5)
+
+    def test_ignores_the_other_way_however_fast(self):
+        self.move(0)
+        for sp in (5.0, 12.0, 20.0):
+            self.assertEqual(self.move(sp), 0.0)
+        self.assertEqual(self.sw.suppressed, 0)
+        self.assertIsNone(self.sw.near_miss)
+
+    def test_no_lockout_after_a_swipe(self):
+        self.move(0)
+        self.move(-6.0)
+        for _ in range(4):
+            self.assertEqual(self.move(8.0), 0.0)         # return stroke
+        self.assertAlmostEqual(self.move(-4.0), -4.0, places=5)   # next swipe at once
+
+
+class TwoHandScrollTests(unittest.TestCase):
+    def setUp(self):
+        self.state = ScrollState()
+        self.th = s.TwoHandScroll(self.state)
+        self.t = 10.0
+        self.y = {"Right": 0.5, "Left": 0.5}
+
+    def run_frames(self, n, right=None, left=None, enabled=True):
+        """n frames; right/left = fingertip speed in palms/s (+ = down), None = hand absent."""
+        events = []
+        for _ in range(n):
+            self.t += FPS_DT
+            hands = []
+            for side, sp in (("Right", right), ("Left", left)):
+                if sp is None:
+                    continue
+                self.y[side] += sp * PALM_LEN * FPS_DT
+                x = 0.7 if side == "Right" else 0.3
+                hands.append(s.Hand("None", 0.9, (x, 0.5), 0.8, 1.9, 0.9,
+                                    tip_y=self.y[side], scale=PALM_LEN, side=side))
+            events += self.th.step(hands, enabled, self.t)
+        return events
+
+    def confirm(self, **hands):
+        self.run_frames(s.CONFIRM_FRAMES, **{k: 0.0 for k in hands})
+
+    def test_right_hand_fingertip_up_scrolls_down(self):
+        self.confirm(right=0)
+        events = self.run_frames(5, right=-8.0)
+        self.assertLess(self.state.velocity, 0)
+        self.assertIn("SCROLL down (swipe, right hand)", events)
+
+    def test_left_hand_fingertip_down_scrolls_up(self):
+        self.confirm(left=0)
+        events = self.run_frames(5, left=8.0)
+        self.assertGreater(self.state.velocity, 0)
+        self.assertIn("SCROLL up (swipe, left hand)", events)
+
+    def test_right_hand_never_scrolls_up(self):
+        self.confirm(right=0)
+        self.run_frames(8, right=8.0)                      # fingertip down, fast
+        self.assertEqual(self.state.velocity, 0)
+
+    def test_left_hand_never_scrolls_down(self):
+        self.confirm(left=0)
+        self.run_frames(8, left=-8.0)
+        self.assertEqual(self.state.velocity, 0)
+
+    def test_repeated_swipes_work_with_no_lockout(self):
+        self.confirm(right=0)
+        events = []
+        for _ in range(3):
+            events += self.run_frames(5, right=-8.0)       # swipe
+            self.assertLessEqual(self.state.velocity, 0)
+            events += self.run_frames(6, right=8.0)        # fast return
+            self.assertLessEqual(self.state.velocity, 0)
+        self.assertEqual(events.count("SCROLL down (swipe, right hand)"), 3)
+
+    def test_other_hand_replaces_the_coasting(self):
+        self.confirm(right=0, left=0)
+        self.run_frames(5, right=-8.0, left=0.0)
+        self.assertLess(self.state.velocity, 0)
+        self.run_frames(5, right=0.0, left=8.0)
+        self.assertGreater(self.state.velocity, 0)
+
+    def test_needs_the_pointing_pose(self):
+        # the pose is only confirmed on the 4th frame, which also gives the
+        # tracker its first sample, so motion during those frames scrolls nothing
+        self.run_frames(s.CONFIRM_FRAMES, right=-8.0)
+        self.assertEqual(self.state.velocity, 0)
+
+    def test_does_nothing_while_disabled(self):
+        self.confirm(right=0)
+        events = self.run_frames(6, right=-8.0, enabled=False)
+        self.assertEqual(self.state.velocity, 0)
+        self.assertEqual(events, [])
+
+    def test_swap_hands(self):
+        self.th = s.TwoHandScroll(self.state, swap_hands=True)
+        self.confirm(left=0)
+        self.run_frames(5, left=-8.0)
+        self.assertLess(self.state.velocity, 0)            # left hand now scrolls down
+
+    def test_hand_with_unknown_side_is_ignored(self):
+        self.confirm(right=0)
+        self.run_frames(4, right=-8.0)
+        v = self.state.velocity
+        self.state.velocity = 0.0
+        hand = s.Hand("None", 0.9, (0.5, 0.5), 0.8, 1.9, 0.9, tip_y=0.5, scale=PALM_LEN, side="")
+        for _ in range(8):
+            self.t += FPS_DT
+            hand.tip_y -= 8.0 * PALM_LEN * FPS_DT
+            self.th.step([hand], True, self.t)
+        self.assertEqual(self.state.velocity, 0)
+        self.assertLess(v, 0)
+
+    def test_controller_does_not_scroll_itself_in_two_hand_mode(self):
+        c = Controller(self.state, swipe_enabled=False)
+        for _ in range(s.MODE_CONFIRM_FRAMES):
+            self.t += FPS_DT
+            c.step(NONE, self.t, None, BOTH_PALMS)
+        self.assertTrue(c.enabled)
+        y = 0.5
+        for _ in range(12):
+            self.t += FPS_DT
+            y += -8.0 * PALM_LEN * FPS_DT
+            c.step(POINT, self.t, None, NONE, (y, PALM_LEN))
+        self.assertEqual(self.state.velocity, 0)
+
+
+class HandsFromResultTests(unittest.TestCase):
+    def result(self, handedness):
+        return SimpleNamespace(
+            hand_landmarks=[make_landmarks(0.5, 1.6, 1.1)],
+            gestures=[[SimpleNamespace(category_name="None", score=0.9)]],
+            handedness=handedness)
+
+    def test_reads_the_side(self):
+        hands = s.hands_from_result(self.result([[SimpleNamespace(category_name="Right")]]))
+        self.assertEqual(hands[0].side, "Right")
+
+    def test_missing_handedness_gives_empty_side(self):
+        self.assertEqual(s.hands_from_result(self.result(None))[0].side, "")
+        self.assertEqual(s.hands_from_result(self.result([]))[0].side, "")
 
 
 class ChooseCameraTests(unittest.TestCase):

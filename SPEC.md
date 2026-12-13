@@ -77,6 +77,18 @@ Scrolling follows a **fingertip swipe** (a "flick"), like a touchscreen. It is a
 - `--speed-scale F` multiplies the distance scrolled (default 1.4, picked by feel; 1.0 is the raw constants). All numbers are named constants at the top of `scroller.py`.
 - There is no thumb up / thumb down scrolling any more.
 
+## 6a. Two-hand mode (`--two-hand`, optional)
+
+An alternative to one-hand swiping that removes the up/down ambiguity: each hand scrolls one way only. Default is off; one-hand mode is unchanged.
+
+- **Right hand scrolls down, left hand scrolls up.** `--swap-hands` reverses it (and fixes it if the hands are being reported the wrong way round). The side is MediaPipe's handedness for the mirrored image, so it is the user's own hand.
+- Each hand has its own pose debouncer and swipe tracker, and needs the same pointing pose (index out, others curled).
+- Only a hand's **natural stroke** counts: fingertip up for the right (scroll-down) hand, fingertip down for the left (scroll-up) hand. The opposite stroke, the hand returning, is ignored by direction however fast, so there is **no timing lockout** and no return-stroke rule in this mode. Repeated swipes with the same hand need no wait.
+- Thresholds are the usual per-direction minimums (`SWIPE_MIN_SPEED`, `SWIPE_MIN_SPEED_UP`).
+- If both hands swipe at once, the swipe that started last wins. A swipe by the other hand replaces any coasting; the same hand only ever speeds coasting up.
+- Enable/disable (both palms / both fists), sounds, momentum and speed scale are unchanged. The one-hand swipe path is switched off, so a single pointing hand does nothing unless it is on its own side. Pinch zoom (`--zoom`) still uses the one-hand active-hand rules.
+- A hand whose side is unknown is ignored.
+
 ## 6b. Zoom (pinch)
 **Currently switched off by default**: it only acts when the script is started with `--zoom`. The pinch pose is still detected without it (so a pinch can't be mistaken for a swipe), but no keystrokes are sent and no `ZOOM` lines are logged. Everything below describes behavior with `--zoom`.
 
@@ -113,7 +125,7 @@ Fail fast with a one-line actionable message and non-zero exit:
 Plain lines to stdout, state changes only (not per frame): startup config, `ENABLED`/`DISABLED`, `ZOOM in|out`, `SCROLL up|down (swipe)` once per swipe, hand lost/found, shutdown. A `--verbose` flag may add per-confirmation detail. No images or video are saved or transmitted.
 
 ## 11. CLI
-`python scroller.py [--camera N | --list-cameras] [--model PATH] [--invert] [--speed-scale F] [--zoom] [--no-sound] [--verbose] [--debug]`
+`python scroller.py [--camera N | --list-cameras] [--model PATH] [--invert] [--speed-scale F] [--two-hand [--swap-hands]] [--zoom] [--no-sound] [--verbose] [--debug]`
 
 `--debug` (alias `--debug-pinch`) prints, about 3 times a second while a hand is visible, each hand's `d`, `ext`, `others` (largest curled-finger extension), its resulting pose and fist/palm mode; and while pointing, the live fingertip speed against the swipe threshold and the number of return strokes ignored; plus one line per swipe with its peak speed and direction. For tuning.
 

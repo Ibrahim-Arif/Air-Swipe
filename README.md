@@ -8,6 +8,7 @@ Point with your index finger and swipe up or down. The page scrolls like a touch
 
 - **Touchscreen-style swipes.** Swipe your fingertip up or down; the page follows with momentum. Slow movements are ignored.
 - **Return-stroke protection.** After a swipe, motion the opposite way is ignored for a moment (2 seconds after a scroll-down swipe, 1 second after a scroll-up swipe), so bringing your hand back doesn't scroll the wrong way. A deliberate hard stroke still reverses right away. Swiping the same way again is never delayed.
+- **Optional two-hand mode.** With `--two-hand`, the right hand only scrolls down and the left hand only scrolls up, so direction can never be misread. See below.
 - **Safe on/off.** Show **both open palms** to enable and **both fists** to disable. Each plays a different sound. It starts disabled, and one hand alone never toggles it.
 - **Mac camera by default.** It picks the built-in camera and skips an iPhone's Continuity Camera.
 - **Optional pinch-to-zoom.** Off by default; turn it on with `--zoom`.
@@ -51,6 +52,14 @@ python scroller.py
 3. Swipe the fingertip up or down quickly. Swiping up scrolls the page down, and swiping down scrolls it up, like a touchscreen.
 4. Show **both fists** to disable it. Stop the program with **Ctrl+C**.
 
+### Two-hand mode
+
+```bash
+python scroller.py --two-hand
+```
+
+Each hand scrolls one way. Point with one finger on your **right hand** and swipe the fingertip **up** to scroll down. Point with your **left hand** and swipe the fingertip **down** to scroll up. A hand only reacts to its own stroke, so bringing it back is simply ignored and there is no waiting between swipes. Use `--swap-hands` to flip the sides, or if your hands are being reported the wrong way round.
+
 ### Options
 
 | Flag | What it does |
@@ -58,6 +67,8 @@ python scroller.py
 | `--camera N` | Use camera index N. Default: the Mac's built-in camera. |
 | `--list-cameras` | Print the available cameras and exit. |
 | `--speed-scale F` | Multiply scroll distance. Default `1.4`. |
+| `--two-hand` | One hand per direction: right scrolls down, left scrolls up. |
+| `--swap-hands` | With `--two-hand`, swap which hand scrolls which way. |
 | `--invert` | Flip the scroll direction. |
 | `--zoom` | Turn on pinch zoom (Cmd+= and Cmd+-). |
 | `--no-sound` | Turn off the enable and disable sounds. |

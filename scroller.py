@@ -10,7 +10,10 @@ BOTH hands showing closed fists disables; BOTH showing open palms enables
 (each plays a different sound). Stop with Ctrl+C.
 
     python scroller.py [--camera N | --list-cameras] [--model PATH] [--invert] [--speed-scale F]
-                       [--zoom] [--no-sound] [--verbose] [--debug]
+                       [--two-hand [--swap-hands]] [--zoom] [--no-sound] [--verbose] [--debug]
+
+With --two-hand, each hand scrolls one way: the right hand scrolls down (swipe
+the fingertip up), the left hand scrolls up (swipe the fingertip down).
 """
 
 from __future__ import annotations
@@ -174,7 +177,8 @@ class SwipeTracker:
                  lockout: float = SWIPE_RETURN_LOCKOUT, min_speed_up: float | None = None,
                  lockout_after_down: float = SWIPE_LOCKOUT_AFTER_DOWN,
                  override_speed: float = SWIPE_OVERRIDE_SPEED,
-                 override_age: float = SWIPE_OVERRIDE_MIN_AGE):
+                 override_age: float = SWIPE_OVERRIDE_MIN_AGE, direction: int = 0):
+        self.direction = direction      # +1 / -1: only swipe that way (two-hand mode); 0: both
         self.min_speed, self.hold_ratio = min_speed, hold_ratio
         self.lockout_after_down = lockout_after_down
         self.override_speed, self.override_age = override_speed, override_age
@@ -239,7 +243,9 @@ class SwipeTracker:
         self._v = self.ema * inst + (1 - self.ema) * self._v
         v = self._v
         if self._peak == 0.0:
-            if abs(v) >= self.min_for(v):
+            if self.direction and v * self.direction < 0:
+                self._counted = False   # one-way tracker: the other way is just the hand returning
+            elif abs(v) >= self.min_for(v):
                 self._near = 0.0
                 if self._locked(v, now):
                     if not self._counted:       # a guarded return stroke
@@ -279,6 +285,7 @@ class Hand:
     others_ext: float | None = None     # largest of middle/ring/pinky tip/wrist / palm length
     tip_y: float | None = None          # index fingertip y (normalized, 0 = top)
     scale: float | None = None          # palm length in normalized image units
+    side: str = ""                      # "Left" / "Right" (the user's own hand), if known
 
     def control_label(self) -> str:
         """The action pose this hand shows, from landmarks: PINCH (thumb and
@@ -314,7 +321,7 @@ def both_hands_mode(hands: list[Hand]) -> str:
     return NONE
 
 
-def hand_from_landmarks(label: str, score: float, lms) -> Hand:
+def hand_from_landmarks(label: str, score: float, lms, side: str = "") -> Hand:
     """Build a Hand from 21 landmarks (objects with .x and .y). 2D only."""
     def dist(a, b):
         return math.hypot(a.x - b.x, a.y - b.y)
@@ -322,8 +329,8 @@ def hand_from_landmarks(label: str, score: float, lms) -> Hand:
     wrist = (lms[0].x, lms[0].y)
     scale = dist(lms[0], lms[9])
     if scale < 1e-6:
-        return Hand(label, score, wrist)
-    return Hand(label, score, wrist,
+        return Hand(label, score, wrist, side=side)
+    return Hand(label, score, wrist, side=side,
                 pinch_d=dist(lms[4], lms[8]) / scale,
                 index_ext=dist(lms[8], lms[0]) / scale,
                 others_ext=max(dist(lms[i], lms[0]) for i in (12, 16, 20)) / scale,
@@ -418,6 +425,20 @@ class ScrollState:
     velocity: float = 0.0   # px/s; positive = scroll up. Set by swipes, decayed by the scroll thread
 
 
+def apply_flick(state: "ScrollState", flick: float, was_swiping: bool) -> float:
+    """Set the shared scroll velocity from a swipe's peak speed. A new swipe the
+    same way the page is still coasting only ever speeds it up (one stroke can
+    split in two, and the weaker half must not cut the scroll short); a swipe
+    the other way replaces it. Returns the velocity that is now set."""
+    velocity = max(-FLICK_MAX_VELOCITY, min(FLICK_MAX_VELOCITY, flick * FLICK_GAIN))
+    with state.lock:
+        cur = state.velocity
+        if not was_swiping and cur * velocity > 0 and abs(cur) > abs(velocity):
+            velocity = cur
+        state.velocity = velocity
+    return velocity
+
+
 class Controller:
     """Confirmed gestures -> enabled flag + scroll/zoom intent. Starts disabled.
 
@@ -430,9 +451,10 @@ class Controller:
     returned events contain "ENABLED" / "DISABLED" when the state flips.
     """
 
-    def __init__(self, state: ScrollState, zoom_enabled: bool = True):
+    def __init__(self, state: ScrollState, zoom_enabled: bool = True, swipe_enabled: bool = True):
         self.state = state
         self.zoom_enabled = zoom_enabled    # False: pinch is still recognized but does nothing
+        self.swipe_enabled = swipe_enabled  # False in two-hand mode: TwoHandScroll does the swiping
         self.debouncer = GestureDebouncer()
         self.mode_debouncer = GestureDebouncer(confirm=MODE_CONFIRM_FRAMES)
         self.zoom = ZoomTracker()
@@ -493,7 +515,7 @@ class Controller:
             self.zoom.reset()
 
         flick = 0.0
-        if self.enabled and confirmed == POINT and tip is not None:
+        if self.enabled and self.swipe_enabled and confirmed == POINT and tip is not None:
             ignored_before = self.swipe.suppressed
             flick = self.swipe.update(tip[0], tip[1], now)
             if self.swipe.suppressed > ignored_before:
@@ -508,16 +530,7 @@ class Controller:
         if flick:
             # Finger moving down drags the page down: the view moves toward
             # earlier content, i.e. scroll up (positive velocity).
-            velocity = max(-FLICK_MAX_VELOCITY, min(FLICK_MAX_VELOCITY, flick * FLICK_GAIN))
-            with self.state.lock:
-                cur = self.state.velocity
-                # A new swipe the same way as the page is still coasting only
-                # ever speeds it up: one stroke can split into two swipes and
-                # the weaker second half must not cut the coasting short. A
-                # swipe the other way replaces it.
-                if not self._swiping and cur * velocity > 0 and abs(cur) > abs(velocity):
-                    velocity = cur
-                self.state.velocity = velocity
+            velocity = apply_flick(self.state, flick, self._swiping)
             self._swipe_peak = flick
             if not self._swiping:
                 self._swiping = True
@@ -532,6 +545,66 @@ class Controller:
         if not self.enabled:
             with self.state.lock:
                 self.state.velocity = 0.0   # disabling stops any coasting at once
+        return events
+
+
+class _Lane:
+    """One hand's scroll lane in two-hand mode: its own pose debouncer and a
+    swipe tracker that only reacts to one direction."""
+
+    def __init__(self, side: str, direction: int):
+        self.side = side
+        self.name = "down" if direction < 0 else "up"       # what this hand scrolls
+        self.debouncer = GestureDebouncer()
+        self.swipe = SwipeTracker(min_speed_up=SWIPE_MIN_SPEED_UP, direction=direction)
+        self.swiping = False
+        self.was_swiping = False
+        self.peak = 0.0
+        self.started = -math.inf
+
+
+class TwoHandScroll:
+    """Two-hand mode: the right hand only scrolls down, the left hand only
+    scrolls up (swap_hands reverses that). Each hand needs the pointing pose
+    and only its natural stroke counts (fingertip up for the down hand,
+    fingertip down for the up hand); the return stroke is ignored by
+    direction, so no timing lockout is needed. If both hands swipe at once the
+    one that started last wins. Enable/disable stays with the Controller."""
+
+    def __init__(self, state: ScrollState, swap_hands: bool = False):
+        self.state = state
+        down_side, up_side = ("Left", "Right") if swap_hands else ("Right", "Left")
+        self.lanes = [_Lane(down_side, -1), _Lane(up_side, +1)]
+
+    def step(self, hands: list[Hand], enabled: bool, now: float) -> list[str]:
+        events: list[str] = []
+        active = []
+        for lane in self.lanes:
+            mine = [h for h in hands if h.side == lane.side]
+            hand = max(mine, key=lambda h: h.score) if mine else None
+            confirmed = lane.debouncer.update(hand.control_label() if hand else NONE)
+            flick = 0.0
+            if (enabled and confirmed == POINT and hand is not None
+                    and hand.tip_y is not None and hand.scale is not None):
+                flick = lane.swipe.update(hand.tip_y, hand.scale, now)
+            else:
+                lane.swipe.reset()
+            lane.was_swiping = lane.swiping
+            if flick:
+                if not lane.swiping:
+                    lane.swiping = True
+                    lane.started = now
+                    events.append(f"SCROLL {lane.name} (swipe, {lane.side.lower()} hand)")
+                lane.peak = flick
+                active.append(lane)
+            else:
+                if lane.swiping:
+                    events.append(f"  swipe peak {abs(lane.peak):.1f} palms/s "
+                                  f"({lane.side.lower()} hand)")
+                lane.swiping = False
+        if active:
+            lead = max(active, key=lambda l: l.started)
+            apply_flick(self.state, lead.peak, lead.was_swiping)
         return events
 
 
@@ -607,10 +680,13 @@ def hands_from_result(result) -> list[Hand]:
             continue
         cats = result.gestures[i] if i < len(result.gestures or []) else []
         cat = cats[0] if cats else None
+        sides = result.handedness[i] if i < len(getattr(result, "handedness", None) or []) else []
+        side = (sides[0].category_name if sides else "") or ""
         hands.append(hand_from_landmarks(
             (cat.category_name if cat else NONE) or NONE,
             cat.score if cat else 0.0,
             lms,
+            side,
         ))
     return hands
 
@@ -669,6 +745,11 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--invert", action="store_true", help="flip scroll direction")
     p.add_argument("--speed-scale", type=float, default=1.4,
                    help="multiply scroll distance (default 1.4; 0.5 = half as far)")
+    p.add_argument("--two-hand", action="store_true",
+                   help="one hand per direction: right hand scrolls down, left hand scrolls up")
+    p.add_argument("--swap-hands", action="store_true",
+                   help="with --two-hand: left hand scrolls down, right hand scrolls up "
+                        "(also fixes it if your hands are being reported the wrong way round)")
     p.add_argument("--zoom", action="store_true",
                    help="turn on pinch zoom (Cmd+= / Cmd+-); off by default for now")
     p.add_argument("--no-sound", action="store_true",
@@ -754,7 +835,8 @@ def main() -> int:
     signal.signal(signal.SIGTERM, lambda *_: stop.set())
 
     state = ScrollState()
-    controller = Controller(state, zoom_enabled=args.zoom)
+    controller = Controller(state, zoom_enabled=args.zoom, swipe_enabled=not args.two_hand)
+    two_hand = TwoHandScroll(state, args.swap_hands) if args.two_hand else None
     selector = HandSelector()
     scroller = threading.Thread(target=scroll_loop,
                                 args=(state, stop, args.invert, args.speed_scale),
@@ -762,7 +844,12 @@ def main() -> int:
     scroller.start()
 
     log(f"started: camera={args.camera} model={args.model.name} invert={args.invert} "
-        f"speed_scale={args.speed_scale} zoom={'on' if args.zoom else 'off'}")
+        f"speed_scale={args.speed_scale} zoom={'on' if args.zoom else 'off'} "
+        f"two_hand={'on' if args.two_hand else 'off'}")
+    if two_hand is not None:
+        down, up = (l.side.lower() for l in two_hand.lanes)
+        log(f"two-hand mode: {down} hand scrolls down, {up} hand scrolls up "
+            "(point with one finger, swipe)")
     log("DISABLED (show BOTH open palms to enable, BOTH fists to disable; Ctrl+C to quit)")
 
     exit_code = 0
@@ -805,7 +892,7 @@ def main() -> int:
                 for h in hands:
                     fmt = lambda v: "n/a" if v is None else f"{v:.2f}"
                     mark = "*" if h is picked else " "
-                    log(f"{mark}hand label={h.label} d={fmt(h.pinch_d)} ext={fmt(h.index_ext)} "
+                    log(f"{mark}hand side={h.side or '?'} label={h.label} d={fmt(h.pinch_d)} ext={fmt(h.index_ext)} "
                         f"others={fmt(h.others_ext)} -> {h.control_label()} "
                         f"(mode {h.mode_label()})")
 
@@ -813,7 +900,14 @@ def main() -> int:
                 and picked.scale is not None else None
             events = controller.step(label, now, picked.pinch_d if picked else None,
                                      both_hands_mode(hands), tip)
-            if debug_now and controller.debouncer.confirmed == POINT:
+            if two_hand is not None:
+                events += two_hand.step(hands, controller.enabled, now)
+            if debug_now and two_hand is not None:
+                for lane in two_hand.lanes:
+                    log(f" {lane.side.lower()} hand (scrolls {lane.name}): "
+                        f"pose={lane.debouncer.confirmed} swipe v={lane.swipe.speed:+.1f} palms/s; "
+                        f"velocity={state.velocity:+.0f} px/s")
+            if debug_now and controller.debouncer.confirmed == POINT and two_hand is None:
                 log(f" swipe v={controller.swipe.speed:+.1f} palms/s "
                     f"(needs {SWIPE_MIN_SPEED} down / {SWIPE_MIN_SPEED_UP} up); velocity={state.velocity:+.0f} px/s; "
                     f"return strokes ignored: {controller.swipe.suppressed}")
